@@ -52,8 +52,13 @@
 //! {"status":"ok","data":{...}}
 //! {"status":"ok"}                       // the service emitted no value
 //! {"status":"accepted","delivered":true} // one-way method: no answer exists
-//! {"status":"error","error":"message"}
+//! {"status":"error","code":"E_BUSINESS","error":"message"}
 //! ```
+//!
+//! The `code` of a failure is the same vocabulary the Node.js gateway and the
+//! Phoenix Channels gateway expose (`E_INVALID_ARGS`, `E_BUSINESS`,
+//! `E_TRANSPORT`, `E_INVALID_JSON`, …), so a Web client can switch on it instead
+//! of parsing the human-readable `error`.
 //!
 //! | Case | HTTP status |
 //! |---|---|
@@ -72,6 +77,16 @@
 //!
 //! Only the reading of **one** value is exposed: a browser cannot consume an
 //! endless stream, and waiting for every value would buffer it in memory.
+//!
+//! # CORS
+//!
+//! The gateway answers a browser preflight (`OPTIONS`) for an origin accepted by
+//! [`allowed_origin_domain()`], and echoes that origin in
+//! `Access-Control-Allow-Origin` on every response. The allowlist is still the
+//! `Origin` check below, so widening it remains a deployment decision. A page
+//! served from a custom scheme (`app://`, `file://`) must therefore either use a
+//! matching `ICE_HTTP_ALLOWED_ORIGIN` or go through the Phoenix Channels gateway,
+//! which has its own explicit origin policy.
 
 // Each `http-*` feature brings its own trillium runtime adapter; the module is
 // compiled only when one of them is on.
@@ -88,10 +103,11 @@ struct HttpGateway {
 
 impl Handler for HttpGateway {
     async fn run(&self, mut conn: Conn) -> Conn {
-        // Origin check.
-        let origin_header = conn.request_headers().get_str("origin").map(str::to_string);
-        if let Some(origin) = origin_header
-            && !is_origin_allowed(&origin)
+        // Origin check. The header is the only browser-originated input here, so
+        // it is validated once and reused for the CORS response headers.
+        let origin = conn.request_headers().get_str("origin").map(str::to_string);
+        if let Some(origin) = origin.as_deref()
+            && !is_origin_allowed(origin)
         {
             log::warn!(
                 "Origin rejected: '{}' (allowed domain: *.{})",
@@ -101,29 +117,49 @@ impl Handler for HttpGateway {
             return json_response(
                 conn,
                 403,
-                serde_json::json!({
-                    "status": "error",
-                    "error": format!(
-                        "Origin '{}' is not allowed. Only the domain '{}' is accepted.",
-                        origin,
+                error_body(
+                    "E_UNAUTHORIZED",
+                    format!(
+                        "Origin '{origin}' is not allowed. Only the domain '{}' is accepted.",
                         allowed_origin_domain()
-                    )
-                }),
+                    ),
+                ),
             );
         }
 
+        // A browser sends a preflight before a cross-origin POST with a JSON
+        // body. Answering it is what makes the gateway usable from a Web page;
+        // without an Origin the request is not a browser preflight, so the
+        // historical 405 is preserved.
+        if matches!(conn.method(), Method::Options) {
+            return match origin.as_deref() {
+                Some(_) => cors_preflight(conn, origin.as_deref()),
+                None => json_response(
+                    conn,
+                    405,
+                    error_body(
+                        "E_METHOD_NOT_ALLOWED",
+                        "Method not allowed. Use GET or POST.",
+                    ),
+                ),
+            };
+        }
+
         let Some((service, method)) = split_path(conn.path()) else {
-            return json_response(
-                conn,
-                404,
-                serde_json::json!({
-                    "status": "error",
-                    "error": "Invalid route. Expected URL format: /{service}/{method}"
-                }),
+            return with_cors(
+                json_response(
+                    conn,
+                    404,
+                    error_body(
+                        "E_UNKNOWN_ROUTE",
+                        "Invalid route. Expected URL format: /{service}/{method}",
+                    ),
+                ),
+                origin.as_deref(),
             );
         };
 
-        match conn.method() {
+        let response = match conn.method() {
             Method::Get => {
                 // Converts the query params into a JSON object.
                 let params = parse_query_string(conn.querystring());
@@ -132,18 +168,27 @@ impl Handler for HttpGateway {
             }
             Method::Post => {
                 let body = conn.request_body_string().await.unwrap_or_default();
-                let json_params = serde_json::from_str(&body).unwrap_or(Value::Null);
+                let json_params = match parse_json_body(&body) {
+                    Ok(value) => value,
+                    Err(message) => {
+                        return with_cors(
+                            json_response(conn, 400, error_body("E_INVALID_JSON", message)),
+                            origin.as_deref(),
+                        );
+                    }
+                };
                 invoke_service(&self.registry, &service, &method, json_params, conn).await
             }
             _ => json_response(
                 conn,
                 405,
-                serde_json::json!({
-                    "status": "error",
-                    "error": "Method not allowed. Use GET or POST."
-                }),
+                error_body(
+                    "E_METHOD_NOT_ALLOWED",
+                    "Method not allowed. Use GET or POST.",
+                ),
             ),
-        }
+        };
+        with_cors(response, origin.as_deref())
     }
 }
 
@@ -227,6 +272,62 @@ fn hex_value(b: u8) -> Option<u8> {
     }
 }
 
+/// Builds the JSON body of a failure, with the stable code every JSON transport
+/// exposes.
+///
+/// `code` is additive: `error` stays the human-readable message a client already
+/// reads, while a Web client can switch on the code without parsing prose.
+fn error_body(code: &str, error: impl Into<String>) -> Value {
+    serde_json::json!({
+        "status": "error",
+        "code": code,
+        "error": error.into(),
+    })
+}
+
+/// Parses the body of a `POST`.
+///
+/// An empty body keeps its historical meaning — "no argument" — so a zero-argument
+/// method called with `curl -X POST` still works. A non-empty body that is not
+/// valid JSON is reported as `E_INVALID_JSON` instead of being silently passed as
+/// `null`, which used to surface as a misleading invalid-parameter error.
+fn parse_json_body(body: &str) -> Result<Value, String> {
+    if body.trim().is_empty() {
+        return Ok(Value::Null);
+    }
+    serde_json::from_str(body)
+        .map_err(|error| format!("the request body is not valid JSON: {error}"))
+}
+
+/// Adds the CORS response headers for an origin accepted by the gateway.
+///
+/// The origin is echoed rather than replaced by `*`, so a credentialed request
+/// keeps working and an unauthorized origin never receives a permissive header.
+fn with_cors(conn: Conn, origin: Option<&str>) -> Conn {
+    match origin {
+        // `with_response_header` requires a value that lives as long as the
+        // response, so the accepted origin is owned here. A preflight or a JSON
+        // answer is one allocation; reading a rejected origin never allocates.
+        Some(origin) => conn
+            .with_response_header("access-control-allow-origin", origin.to_owned())
+            .with_response_header("vary", "origin"),
+        None => conn,
+    }
+}
+
+/// Answers a browser preflight (`OPTIONS`) for an accepted origin.
+fn cors_preflight(conn: Conn, origin: Option<&str>) -> Conn {
+    let conn = conn
+        .with_status(204)
+        .with_response_header("access-control-allow-methods", "GET, POST, OPTIONS")
+        .with_response_header(
+            "access-control-allow-headers",
+            "content-type, authorization",
+        )
+        .with_response_header("access-control-max-age", "600");
+    with_cors(conn, origin).halt()
+}
+
 /// Builds a JSON response with the given status code.
 fn json_response(conn: Conn, status: u16, value: Value) -> Conn {
     conn.with_response_header("content-type", "application/json")
@@ -301,10 +402,10 @@ async fn invoke_service(
         return json_response(
             conn,
             400,
-            serde_json::json!({
-                "status": "error",
-                "error": "Service and method names are required in the URL: /{service}/{method}"
-            }),
+            error_body(
+                "E_INVALID_ARGS",
+                "Service and method names are required in the URL: /{service}/{method}",
+            ),
         );
     }
 
@@ -313,10 +414,13 @@ async fn invoke_service(
         return json_response(
             conn,
             404,
-            serde_json::json!({
-                "status": "error",
-                "error": format!("Unknown service '{}'. Make sure this service is exposed via start_http_gateway!.", service)
-            }),
+            error_body(
+                "E_UNKNOWN_SERVICE",
+                format!(
+                    "Unknown service '{}'. Make sure this service is exposed via start_http_gateway!.",
+                    service
+                ),
+            ),
         );
     };
 
@@ -325,10 +429,10 @@ async fn invoke_service(
         return json_response(
             conn,
             404,
-            serde_json::json!({
-                "status": "error",
-                "error": format!("Unknown method '{}' for service '{}'", method, service)
-            }),
+            error_body(
+                "E_UNKNOWN_METHOD",
+                format!("Unknown method '{}' for service '{}'", method, service),
+            ),
         );
     };
 
@@ -348,17 +452,12 @@ async fn invoke_service(
         ),
         Err(error) => {
             // A transport failure is not the caller's mistake: not a bad request.
-            let (status, message) = match error {
-                JsonCallError::InvalidArgs(message) | JsonCallError::Business(message) => {
-                    (400, message)
-                }
-                JsonCallError::Transport(message) => (502, message),
+            let (status, code, message) = match error {
+                JsonCallError::InvalidArgs(message) => (400, "E_INVALID_ARGS", message),
+                JsonCallError::Business(message) => (400, "E_BUSINESS", message),
+                JsonCallError::Transport(message) => (502, "E_TRANSPORT", message),
             };
-            json_response(
-                conn,
-                status,
-                serde_json::json!({ "status": "error", "error": message }),
-            )
+            json_response(conn, status, error_body(code, message))
         }
     }
 }
@@ -582,5 +681,39 @@ mod tests {
         assert_eq!(percent_decode("hello+world"), "hello world");
         assert_eq!(percent_decode("a%21b"), "a!b");
         assert_eq!(percent_decode("%C3%A9"), "é");
+    }
+
+    #[test]
+    fn error_body_carries_the_stable_code() {
+        let body = error_body("E_BUSINESS", "denied");
+        assert_eq!(body["status"], "error");
+        assert_eq!(body["code"], "E_BUSINESS");
+        assert_eq!(body["error"], "denied");
+    }
+
+    #[test]
+    fn parse_json_body_keeps_an_empty_body_as_no_argument() {
+        assert_eq!(
+            parse_json_body("").expect("empty body is valid"),
+            Value::Null
+        );
+        assert_eq!(
+            parse_json_body("  \n").expect("blank body is valid"),
+            Value::Null
+        );
+    }
+
+    #[test]
+    fn parse_json_body_accepts_a_json_value() {
+        assert_eq!(
+            parse_json_body(r#"{"name":"Alice"}"#).expect("valid JSON"),
+            serde_json::json!({ "name": "Alice" })
+        );
+    }
+
+    #[test]
+    fn parse_json_body_reports_invalid_json() {
+        let message = parse_json_body("{not json}").expect_err("invalid JSON must be refused");
+        assert!(message.contains("not valid JSON"), "{message}");
     }
 }

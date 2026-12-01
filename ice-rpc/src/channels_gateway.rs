@@ -927,26 +927,41 @@ enum AdmissionError {
     Duplicate,
 }
 
-/// The payload of a `call` or `stream` push.
+/// A `call` or `stream` push, deserialized by borrowing the payload.
 ///
 /// The service is named by the topic and the correlation id by the Phoenix
-/// `ref`, so the payload only carries the method and its arguments.
+/// `ref`, so the payload only carries the method and its arguments. Deserializing
+/// from `&Value` borrows the method and lets serde copy only `args`, which is
+/// what the call has to own; the alternative — `from_value(payload.clone())` —
+/// cloned the whole payload, unknown fields included.
 #[derive(serde::Deserialize)]
+struct CallRequestRef<'a> {
+    #[serde(borrow)]
+    method: &'a str,
+    #[serde(default)]
+    args: Value,
+}
+
+/// The owned form of a `call` or `stream` push.
 struct CallRequest {
     method: String,
-    #[serde(default)]
     args: Value,
 }
 
 impl CallRequest {
     /// Parses and validates the payload of a `call` or `stream` push.
     fn parse(payload: &Value) -> Result<Self, String> {
-        let request: Self = serde_json::from_value(payload.clone())
+        // `&Value` is itself a `Deserializer`: the borrow reaches the method
+        // string, and `args` is the only value copied out of the payload.
+        let request: CallRequestRef<'_> = serde::Deserialize::deserialize(payload)
             .map_err(|error| format!("invalid call payload: {error}"))?;
         if request.method.is_empty() {
             return Err("method is required".to_string());
         }
-        Ok(request)
+        Ok(Self {
+            method: request.method.to_owned(),
+            args: request.args,
+        })
     }
 }
 
@@ -1049,6 +1064,21 @@ mod tests {
     fn call_request_defaults_args_to_null() {
         let request = CallRequest::parse(&json!({ "method": "m" })).expect("valid request");
         assert_eq!(request.args, Value::Null);
+    }
+
+    #[test]
+    fn call_request_ignores_fields_the_envelope_already_carries() {
+        // The topic names the service and the Phoenix `ref` the call, so a
+        // payload that repeats them must still parse, and only `args` is copied.
+        let payload = json!({
+            "method": "get_user_age",
+            "args": { "name": "Alice" },
+            "service": "DatabaseService",
+            "ref": "1",
+        });
+        let request = CallRequest::parse(&payload).expect("valid request");
+        assert_eq!(request.method, "get_user_age");
+        assert_eq!(request.args, json!({ "name": "Alice" }));
     }
 
     #[test]

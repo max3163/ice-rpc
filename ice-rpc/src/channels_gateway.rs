@@ -85,6 +85,7 @@ use crate::gateway_registry::JsonInvokerRegistry;
 use crate::http_gateway::HttpGatewayConfig;
 use crate::json::{
     JsonCallError, JsonEventSink, JsonInvokerFactory, JsonOutcome, JsonStreamEvent, first_json,
+    json_reply,
 };
 
 /// Configuration of the Phoenix Channels gateway.
@@ -555,8 +556,10 @@ impl ChannelsHandler {
             };
             match futures_lite::future::or(call, cancelled).await {
                 Some(Ok(outcome)) => {
+                    // The success shape `{kind, data}` is the one the JSON
+                    // contract already publishes, so the gateway reuses it.
                     client
-                        .reply_ok(&event, &reply_outcome_payload(outcome))
+                        .reply_ok(&event, &json_reply(Some(Ok(outcome))))
                         .await;
                 }
                 Some(Err(error)) => {
@@ -962,23 +965,17 @@ fn origin_allowed(origin: &str, allowed: &[String]) -> bool {
 }
 
 /// Maps the JSON contract error onto the gateway's stable code.
+///
+/// The code comes from [`JsonCallError::code()`], the single table the JSON
+/// contract owns. Only the message is borrowed here, so a Phoenix rejection
+/// still renders the service text without formatting it into a new `String`.
 fn map_call_error(error: &JsonCallError) -> (&'static str, &str) {
-    match error {
-        JsonCallError::InvalidArgs(message) => (E_INVALID_ARGS, message),
-        JsonCallError::Business(message) => (E_BUSINESS, message),
-        JsonCallError::Transport(message) => (E_TRANSPORT, message),
-    }
-}
-
-/// Builds the `response` object of a successful unary call.
-fn reply_outcome_payload(outcome: JsonOutcome) -> Value {
-    match outcome {
-        JsonOutcome::Value(value) => json!({ "kind": "value", "data": value }),
-        JsonOutcome::Nothing => json!({ "kind": "nothing" }),
-        JsonOutcome::Accepted { delivered } => {
-            json!({ "kind": "accepted", "delivered": delivered })
-        }
-    }
+    let message = match error {
+        JsonCallError::InvalidArgs(message)
+        | JsonCallError::Business(message)
+        | JsonCallError::Transport(message) => message.as_str(),
+    };
+    (error.code(), message)
 }
 
 /// Phoenix reserves this topic for its heartbeat.
@@ -992,8 +989,6 @@ const E_INVALID_ARGS: &str = "E_INVALID_ARGS";
 const E_INVALID_REF: &str = "E_INVALID_REF";
 const E_DUPLICATE_REF: &str = "E_DUPLICATE_REF";
 const E_NOT_JOINED: &str = "E_NOT_JOINED";
-const E_BUSINESS: &str = "E_BUSINESS";
-const E_TRANSPORT: &str = "E_TRANSPORT";
 const E_LIMIT: &str = "E_LIMIT";
 const E_CANCELLED: &str = "E_CANCELLED";
 
@@ -1166,18 +1161,19 @@ mod tests {
 
     #[test]
     fn call_outcomes_map_to_the_documented_payloads() {
-        assert_eq!(
-            reply_outcome_payload(JsonOutcome::Value(json!(7))),
-            json!({ "kind": "value", "data": 7 })
-        );
-        assert_eq!(
-            reply_outcome_payload(JsonOutcome::Nothing),
-            json!({ "kind": "nothing" })
-        );
-        assert_eq!(
-            reply_outcome_payload(JsonOutcome::Accepted { delivered: true }),
-            json!({ "kind": "accepted", "delivered": true })
-        );
+        for (outcome, expected) in [
+            (
+                JsonOutcome::Value(json!(7)),
+                json!({ "kind": "value", "data": 7 }),
+            ),
+            (JsonOutcome::Nothing, json!({ "kind": "nothing" })),
+            (
+                JsonOutcome::Accepted { delivered: true },
+                json!({ "kind": "accepted", "delivered": true }),
+            ),
+        ] {
+            assert_eq!(json_reply(Some(Ok(outcome))), expected);
+        }
     }
 
     #[test]
@@ -1189,18 +1185,18 @@ mod tests {
 
     #[test]
     fn call_errors_map_to_the_stable_codes() {
-        assert_eq!(
-            map_call_error(&JsonCallError::InvalidArgs("x".to_string())).0,
-            E_INVALID_ARGS
-        );
-        assert_eq!(
-            map_call_error(&JsonCallError::Business("x".to_string())).0,
-            E_BUSINESS
-        );
-        assert_eq!(
-            map_call_error(&JsonCallError::Transport("x".to_string())).0,
-            E_TRANSPORT
-        );
+        for (error, code) in [
+            (
+                JsonCallError::InvalidArgs("x".to_string()),
+                "E_INVALID_ARGS",
+            ),
+            (JsonCallError::Business("x".to_string()), "E_BUSINESS"),
+            (JsonCallError::Transport("x".to_string()), "E_TRANSPORT"),
+        ] {
+            // The gateway code and the contract code are one and the same.
+            assert_eq!(error.code(), code);
+            assert_eq!(map_call_error(&error), (code, "x"));
+        }
     }
 
     struct DenyAuthorizer;

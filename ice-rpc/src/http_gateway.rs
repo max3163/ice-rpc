@@ -789,10 +789,21 @@ fn parse_json_body(body: &str) -> Result<Value, String> {
 }
 
 /// Builds a JSON response with the given status code.
+///
+/// The body is serialized straight into the byte buffer the response takes
+/// ownership of, instead of formatting a `String` first and recopying it.
 fn json_response(conn: Conn, status: u16, value: Value) -> Conn {
+    // A `serde_json::Value` has no unserializable representation — no
+    // non-finite float, no non-string map key — so this fallback is
+    // unreachable; it keeps the request path panic-free without an `unwrap`.
+    let body = serde_json::to_vec(&value).unwrap_or_else(|error| {
+        log::error!("a JSON response could not be serialized: {error}");
+        br#"{"status":"error","code":"E_TRANSPORT","error":"the response could not be serialized"}"#
+            .to_vec()
+    });
     conn.with_response_header("content-type", "application/json")
         .with_status(status)
-        .with_body(value.to_string())
+        .with_body(body)
         .halt()
 }
 
@@ -912,10 +923,18 @@ async fn invoke_service(
         ),
         Err(error) => {
             // A transport failure is not the caller's mistake: not a bad request.
-            let (status, code, message) = match error {
-                JsonCallError::InvalidArgs(message) => (400, "E_INVALID_ARGS", message),
-                JsonCallError::Business(message) => (400, "E_BUSINESS", message),
-                JsonCallError::Transport(message) => (502, "E_TRANSPORT", message),
+            let status = match &error {
+                JsonCallError::InvalidArgs(_) | JsonCallError::Business(_) => 400,
+                JsonCallError::Transport(_) => 502,
+            };
+            // The code belongs to the JSON contract, the HTTP status to the
+            // transport; neither table is duplicated here.
+            let code = error.code();
+            // Move the message instead of formatting it: the body owns it anyway.
+            let message = match error {
+                JsonCallError::InvalidArgs(message)
+                | JsonCallError::Business(message)
+                | JsonCallError::Transport(message) => message,
             };
             json_response(conn, status, error_body(code, message))
         }

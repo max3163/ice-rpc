@@ -370,6 +370,28 @@ mod tests {
     }
 
     #[test]
+    fn the_contract_codes_agree_with_the_gateway_codes() {
+        // One client can switch on `JsonCallError::code()` whatever the
+        // transport, so the two tables must not drift apart.
+        for (error, expected) in [
+            (
+                JsonCallError::InvalidArgs(String::new()),
+                GatewayErrorCode::InvalidArgs,
+            ),
+            (
+                JsonCallError::Business(String::new()),
+                GatewayErrorCode::Business,
+            ),
+            (
+                JsonCallError::Transport(String::new()),
+                GatewayErrorCode::Transport,
+            ),
+        ] {
+            assert_eq!(error.code(), expected.as_str());
+        }
+    }
+
+    #[test]
     fn a_completion_without_a_value_is_a_business_failure() {
         let error = no_value("MockService", "watch");
         assert_eq!(error.code(), GatewayErrorCode::Business);

@@ -19,6 +19,14 @@
 //! gateway (`gateway_nodejs`), the HTTP gateway — which consumes the very same
 //! [`JsonInvoker`](crate::json::JsonInvoker) — a Rust test double, or a future
 //! WASM host: they all register or consume the types below.
+//!
+//! Every consumer repeats the same mapping from [`JsonOutcome`](crate::json::JsonOutcome)
+//! and [`JsonCallError`](crate::json::JsonCallError) to a reply body.
+//! [`json_reply`](crate::json::json_reply) and
+//! [`stream_reply`](crate::json::stream_reply) are that mapping, written once; a
+//! transport with its own wire shape keeps it and uses
+//! [`JsonCallError::code`](crate::json::JsonCallError::code) alone to classify
+//! the failure.
 
 #[cfg(feature = "json")]
 use rkyv::util::AlignedVec;
@@ -91,6 +99,41 @@ impl std::fmt::Display for JsonCallError {
             Self::InvalidArgs(message) | Self::Business(message) | Self::Transport(message) => {
                 f.write_str(message)
             }
+        }
+    }
+}
+
+impl JsonCallError {
+    /// Returns the stable, transport-neutral code of this failure.
+    ///
+    /// The code is what a JSON client switches on: it tells whether the caller
+    /// can fix the request (`E_INVALID_ARGS`), whether the service refused it
+    /// (`E_BUSINESS`), or whether the failure is technical (`E_TRANSPORT`). The
+    /// strings match the ones the Node.js gateway already publishes, so one
+    /// client can classify a failure whatever the transport.
+    ///
+    /// The match is exhaustive on purpose: a new variant must be given a code,
+    /// and the compiler catches that here rather than in every transport.
+    ///
+    /// The call allocates nothing, which lets a transport classify a failure
+    /// without formatting its message first.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use ice_rpc::json::JsonCallError;
+    ///
+    /// assert_eq!(
+    ///     JsonCallError::Business("denied".to_string()).code(),
+    ///     "E_BUSINESS"
+    /// );
+    /// ```
+    #[must_use]
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::InvalidArgs(_) => "E_INVALID_ARGS",
+            Self::Business(_) => "E_BUSINESS",
+            Self::Transport(_) => "E_TRANSPORT",
         }
     }
 }
@@ -489,6 +532,97 @@ where
     }
 }
 
+// ── Reply envelopes: the one mapping every JSON consumer repeats ─────────────
+
+/// Builds the transport-neutral envelope of a unary reply.
+///
+/// This is the mapping each JSON consumer repeats today: `Some(Ok(…))` becomes
+/// `{ "kind": "value" | "nothing" | "accepted" }`, a failure becomes
+/// `{ "kind": "error", "code", "message" }`, and `None` — no such method — gets
+/// `E_UNKNOWN_METHOD`. A unary call is therefore one line:
+/// `json_reply(first_json(invoker, method, args).await)`.
+///
+/// The envelope is a **default**, not a mandate. A transport that already has a
+/// wire shape (`{ "status", … }` for HTTP, a Phoenix `phx_reply`) keeps it, and
+/// an application embedding the JSON view may adapt the body; only `code()` is
+/// needed to stay portable.
+///
+/// # Example
+///
+/// ```
+/// use ice_rpc::json::{json_reply, JsonCallError, JsonOutcome};
+/// use serde_json::json;
+///
+/// assert_eq!(
+///     json_reply(Some(Ok(JsonOutcome::Value(json!(7))))),
+///     json!({ "kind": "value", "data": 7 })
+/// );
+/// assert_eq!(
+///     json_reply(Some(Err(JsonCallError::Business("denied".to_string())))),
+///     json!({ "kind": "error", "code": "E_BUSINESS", "message": "denied" })
+/// );
+/// ```
+#[must_use]
+pub fn json_reply(reply: Option<JsonResult>) -> Value {
+    match reply {
+        Some(Ok(JsonOutcome::Value(data))) => serde_json::json!({ "kind": "value", "data": data }),
+        Some(Ok(JsonOutcome::Nothing)) => serde_json::json!({ "kind": "nothing" }),
+        Some(Ok(JsonOutcome::Accepted { delivered })) => {
+            serde_json::json!({ "kind": "accepted", "delivered": delivered })
+        }
+        Some(Err(error)) => serde_json::json!({
+            "kind": "error",
+            "code": error.code(),
+            "message": error.to_string(),
+        }),
+        // Not a `JsonCallError` on the 0.4 line: the method is absent, which no
+        // caller mistake or transport outage describes.
+        None => serde_json::json!({
+            "kind": "error",
+            "code": "E_UNKNOWN_METHOD",
+            "message": "the requested method does not exist",
+        }),
+    }
+}
+
+/// Builds the transport-neutral envelope of one streamed event.
+///
+/// The counterpart of [`json_reply`] for a stream: `Next` becomes
+/// `{ "kind": "next", "data": … }`, the terminal events become `complete`,
+/// `accepted` or a terminal `error`. Both helpers take their payload by value,
+/// so a reply never clones the JSON tree it carries.
+///
+/// # Example
+///
+/// ```
+/// use ice_rpc::json::{stream_reply, JsonStreamEvent};
+/// use serde_json::json;
+///
+/// assert_eq!(
+///     stream_reply(JsonStreamEvent::Next(json!(1))),
+///     json!({ "kind": "next", "data": 1 })
+/// );
+/// assert_eq!(
+///     stream_reply(JsonStreamEvent::Complete),
+///     json!({ "kind": "complete" })
+/// );
+/// ```
+#[must_use]
+pub fn stream_reply(event: JsonStreamEvent) -> Value {
+    match event {
+        JsonStreamEvent::Next(data) => serde_json::json!({ "kind": "next", "data": data }),
+        JsonStreamEvent::Complete => serde_json::json!({ "kind": "complete" }),
+        JsonStreamEvent::Accepted { delivered } => {
+            serde_json::json!({ "kind": "accepted", "delivered": delivered })
+        }
+        JsonStreamEvent::Failed(error) => serde_json::json!({
+            "kind": "error",
+            "code": error.code(),
+            "message": error.to_string(),
+        }),
+    }
+}
+
 // ── Reading one argument, shared by every generated helper ──────────────────
 
 /// Decodes one argument of a call.
@@ -624,6 +758,77 @@ mod tests {
         ] {
             assert_eq!(error.to_string(), message);
         }
+    }
+
+    #[test]
+    fn a_call_error_has_a_stable_code_per_variant() {
+        // The strings are the contract a JavaScript client switches on, so they
+        // are asserted literally rather than against the same helper.
+        for (error, code) in [
+            (JsonCallError::InvalidArgs(String::new()), "E_INVALID_ARGS"),
+            (JsonCallError::Business(String::new()), "E_BUSINESS"),
+            (JsonCallError::Transport(String::new()), "E_TRANSPORT"),
+        ] {
+            assert_eq!(error.code(), code);
+        }
+    }
+
+    #[test]
+    fn a_unary_reply_becomes_the_documented_envelope() {
+        assert_eq!(
+            json_reply(Some(Ok(JsonOutcome::Value(serde_json::json!(7))))),
+            serde_json::json!({ "kind": "value", "data": 7 })
+        );
+        assert_eq!(
+            json_reply(Some(Ok(JsonOutcome::Nothing))),
+            serde_json::json!({ "kind": "nothing" })
+        );
+        assert_eq!(
+            json_reply(Some(Ok(JsonOutcome::Accepted { delivered: true }))),
+            serde_json::json!({ "kind": "accepted", "delivered": true })
+        );
+        assert_eq!(
+            json_reply(Some(Err(JsonCallError::Business(String::from("denied"))))),
+            serde_json::json!({
+                "kind": "error",
+                "code": "E_BUSINESS",
+                "message": "denied",
+            })
+        );
+        assert_eq!(
+            json_reply(None),
+            serde_json::json!({
+                "kind": "error",
+                "code": "E_UNKNOWN_METHOD",
+                "message": "the requested method does not exist",
+            })
+        );
+    }
+
+    #[test]
+    fn a_stream_event_becomes_the_documented_envelope() {
+        assert_eq!(
+            stream_reply(JsonStreamEvent::Next(serde_json::json!(1))),
+            serde_json::json!({ "kind": "next", "data": 1 })
+        );
+        assert_eq!(
+            stream_reply(JsonStreamEvent::Complete),
+            serde_json::json!({ "kind": "complete" })
+        );
+        assert_eq!(
+            stream_reply(JsonStreamEvent::Accepted { delivered: false }),
+            serde_json::json!({ "kind": "accepted", "delivered": false })
+        );
+        assert_eq!(
+            stream_reply(JsonStreamEvent::Failed(JsonCallError::Transport(
+                String::from("link down")
+            ))),
+            serde_json::json!({
+                "kind": "error",
+                "code": "E_TRANSPORT",
+                "message": "link down",
+            })
+        );
     }
 
     /// A minimal host: echoes the arguments as one event.

@@ -238,6 +238,36 @@ pub fn gen_json_invoker_impl(input: &JsonGenInput<'_>) -> TokenStream {
     let call_helpers: Vec<TokenStream> = methods.iter().map(gen_invoker_call_helper).collect();
     let stream_helpers: Vec<TokenStream> = methods.iter().map(gen_invoker_stream_helper).collect();
     let stream_arms: Vec<TokenStream> = methods.iter().map(gen_invoker_stream_arm).collect();
+    let method_infos: Vec<TokenStream> = methods
+        .iter()
+        .map(|method| {
+            let name = method.fn_name.to_string();
+            let args: Vec<TokenStream> = method
+                .arg_names
+                .iter()
+                .zip(method.arg_types.iter())
+                .map(|(arg_name, arg_type)| {
+                    let arg_name = arg_name.to_string();
+                    let type_name = compact_type_name(arg_type);
+                    quote! {
+                        ice_rpc::codegen::JsonArgInfo::new(#arg_name, #type_name)
+                    }
+                })
+                .collect();
+            let ok_type = compact_type_name(&method.ok_type);
+            let err_type = compact_type_name(&method.err_type);
+            let oneway = method.oneway;
+            quote! {
+                ice_rpc::codegen::JsonMethodInfo::new(
+                    #name,
+                    &[#(#args),*],
+                    #ok_type,
+                    #err_type,
+                    #oneway,
+                )
+            }
+        })
+        .collect();
 
     quote! {
         // One inherent helper per method, next to the table that calls it, so the
@@ -245,12 +275,20 @@ pub fn gen_json_invoker_impl(input: &JsonGenInput<'_>) -> TokenStream {
         impl #proxy_name {
             #(#call_helpers)*
             #(#stream_helpers)*
+
+            /// The declared surface, as static metadata for introspection.
+            const JSON_METHODS: &'static [ice_rpc::codegen::JsonMethodInfo] =
+                &[#(#method_infos),*];
         }
 
         #[ice_rpc::codegen::async_trait::async_trait]
         impl ice_rpc::codegen::JsonInvoker for #proxy_name {
             fn service_name(&self) -> &'static str {
                 <#proxy_name as ice_rpc::codegen::ServiceNamed>::SERVICE_NAME
+            }
+
+            fn methods(&self) -> &'static [ice_rpc::codegen::JsonMethodInfo] {
+                Self::JSON_METHODS
             }
 
             async fn invoke_json_stream(
@@ -270,6 +308,29 @@ pub fn gen_json_invoker_impl(input: &JsonGenInput<'_>) -> TokenStream {
             }
         }
     }
+}
+
+/// Renders a declared type as a compact string for introspection.
+///
+/// `quote!` inserts spaces around punctuation (`Vec < u8 >`, `std :: string ::
+/// String`); the contract wants the spelling a Rust developer reads, so the
+/// spaces around the punctuation are removed while a space that separates two
+/// identifiers (`&'static str`, `dyn Trait + Send`) is kept.
+fn compact_type_name(ty: &Type) -> String {
+    quote!(#ty)
+        .to_string()
+        .replace(" < ", "<")
+        .replace("< ", "<")
+        .replace(" >", ">")
+        .replace(" ,", ",")
+        .replace(" :: ", "::")
+        .replace(":: ", "::")
+        .replace(" ::", "::")
+        .replace("& ", "&")
+        .replace(" [", "[")
+        .replace("[ ", "[")
+        .replace(" ]", "]")
+        .replace(" ;", ";")
 }
 
 /// Builds the inherent helper that decodes one method's arguments and invokes it.

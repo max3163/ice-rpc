@@ -425,17 +425,17 @@ refines with the two variants.
 
 Every variant the enum declares, in declaration order:
 
-| Variant               | Meaning                                                                                                                                                                                                                                                                                      | Retryable |
-| --------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------- |
-| `SerializationError`  | rkyv serialization/deserialization failure                                                                                                                                                                                                                                                   | no        |
-| `TransportError`      | iceoryx2 I/O failure (loan, send, receive, port creation), including publisher loan-limit saturation | yes       |
-| `Timeout`             | deadline exceeded                                                                                                                                                                                                                                                                            | yes       |
-| `Cancelled`           | cancelled by a global shutdown (SIGINT/SIGTERM or programmatic), a `take_until` token or a `timeout`; a remote Cancel published by a consumer that abandoned the call is handled by the provider and stays silent                                                                            | no        |
-| `Internal`            | unexpected internal error / invariant violation                                                                                                                                                                                                                                              | no        |
+| Variant               | Meaning                                                                                                                                                                                                                                                                                                                             | Retryable |
+| --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------- |
+| `SerializationError`  | rkyv serialization/deserialization failure                                                                                                                                                                                                                                                                                          | no        |
+| `TransportError`      | iceoryx2 I/O failure (loan, send, receive, port creation), including publisher loan-limit saturation                                                                                                                                                                                                                                | yes       |
+| `Timeout`             | deadline exceeded                                                                                                                                                                                                                                                                                                                   | yes       |
+| `Cancelled`           | cancelled by a global shutdown (SIGINT/SIGTERM or programmatic), a `take_until` token or a `timeout`; a remote Cancel published by a consumer that abandoned the call is handled by the provider and stays silent                                                                                                                   | no        |
+| `Internal`            | unexpected internal error / invariant violation                                                                                                                                                                                                                                                                                     | no        |
 | `ProtocolMismatch`    | the service on the bus was recorded with a different configuration — another build with different compiled-in service floors, a peer resolving another `iceoryx2.toml` — or its state was left behind by a process killed while it held it; no amount of retrying resolves it — see [`docs/wire-compat.md`](../docs/wire-compat.md) | no        |
-| `UnknownMethod`       | the provider has no method of that name on the requested service; answered at once, so a typo or a stale client is diagnosable instead of ending in a transport timeout                                                                                                                      | no        |
-| `UnknownService`      | no service is registered under the requested id on that channel; answered at once too, and it names the id in hexadecimal because a hash cannot be inverted                                                                                                                                  | no        |
-| `IncompatibleVersion` | the provider was built with another `#[service(version = N)]`; emitted before the payload is decoded, and no amount of retrying resolves it — both peers must be rebuilt with the same declared version                                                                                      | no        |
+| `UnknownMethod`       | the provider has no method of that name on the requested service; answered at once, so a typo or a stale client is diagnosable instead of ending in a transport timeout                                                                                                                                                             | no        |
+| `UnknownService`      | no service is registered under the requested id on that channel; answered at once too, and it names the id in hexadecimal because a hash cannot be inverted                                                                                                                                                                         | no        |
+| `IncompatibleVersion` | the provider was built with another `#[service(version = N)]`; emitted before the payload is decoded, and no amount of retrying resolves it — both peers must be rebuilt with the same declared version                                                                                                                             | no        |
 
 Four names that appeared in an earlier version of this table — `DiscoveryError`,
 `ProviderUnavailable`, `ServiceNotFound`, `PayloadTooLarge` — have **no** variant.
@@ -657,6 +657,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 Services are then reachable through `/{service}/{method}`.
+
+`GET /_rpc/services` and `GET /_rpc/schema` describe the exposed surface
+(service names, methods, arguments, types, one-way and streaming flags) without
+calling a service. Both accept `service` and `method` query parameters; a
+filtered `/services` returns the detailed `/schema` shape. The metadata is
+generated by `#[service]` from the trait declaration.
 
 ## Phoenix Channels gateway (optional)
 

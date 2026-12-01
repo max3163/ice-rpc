@@ -51,6 +51,17 @@ impl JsonInvokerRegistry {
         self.inner.factories.contains_key(service_name)
     }
 
+    /// Returns the exposed service names, sorted, without building an invoker.
+    ///
+    /// The HTTP introspection routes use it to list the surface without paying
+    /// the cost of every factory; a caller that also needs the methods calls
+    /// [`Self::get_or_create`] afterward.
+    pub(crate) fn service_names(&self) -> Vec<&'static str> {
+        let mut names: Vec<&'static str> = self.inner.factories.keys().copied().collect();
+        names.sort_unstable();
+        names
+    }
+
     /// Returns the JSON view of `service_name`, creating it on the first call.
     ///
     /// `None` means the service is not exposed by this gateway.

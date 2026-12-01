@@ -867,12 +867,52 @@ impl DatabaseApiProxy {
             .await;
         Ok(())
     }
+    /// The declared surface, as static metadata for introspection.
+    const JSON_METHODS: &'static [ice_rpc::codegen::JsonMethodInfo] = &[
+        ice_rpc::codegen::JsonMethodInfo::new(
+            "add",
+            &[
+                ice_rpc::codegen::JsonArgInfo::new("a", "i32"),
+                ice_rpc::codegen::JsonArgInfo::new("b", "i32"),
+            ],
+            "i32",
+            "String",
+            false,
+        ),
+        ice_rpc::codegen::JsonMethodInfo::new(
+            "get",
+            &[ice_rpc::codegen::JsonArgInfo::new("key", "String")],
+            "String",
+            "String",
+            false,
+        ),
+        ice_rpc::codegen::JsonMethodInfo::new(
+            "put",
+            &[
+                ice_rpc::codegen::JsonArgInfo::new("key", "String"),
+                ice_rpc::codegen::JsonArgInfo::new("value", "Vec<u8>"),
+            ],
+            "()",
+            "String",
+            false,
+        ),
+        ice_rpc::codegen::JsonMethodInfo::new(
+            "notify",
+            &[ice_rpc::codegen::JsonArgInfo::new("message", "String")],
+            "()",
+            "()",
+            true,
+        ),
+    ];
 }
 #[allow(missing_docs)]
 #[ice_rpc::codegen::async_trait::async_trait]
 impl ice_rpc::codegen::JsonInvoker for DatabaseApiProxy {
     fn service_name(&self) -> &'static str {
         <DatabaseApiProxy as ice_rpc::codegen::ServiceNamed>::SERVICE_NAME
+    }
+    fn methods(&self) -> &'static [ice_rpc::codegen::JsonMethodInfo] {
+        Self::JSON_METHODS
     }
     async fn invoke_json_stream(
         &self,

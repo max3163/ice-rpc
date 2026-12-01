@@ -30,6 +30,18 @@
 //!
 //! The REST gateway is mounted on the same port; `GET /GreeterService/hello?name=Alice`
 //! still works.
+//!
+//! The introspection routes are mounted there too:
+//!
+//! ```bash
+//! curl -s http://127.0.0.1:8080/_rpc/services
+//! curl -s http://127.0.0.1:8080/_rpc/schema
+//! curl -s 'http://127.0.0.1:8080/_rpc/services?service=GreeterService&method=hello'
+//! ```
+//!
+//! They list `GreeterService`, its `hello` and `countdown` methods, their
+//! arguments and their streaming/one-way flags, without calling the service.
+//! A filtered `/services` returns the detailed `/schema` shape.
 
 #![allow(missing_docs)] // example target: documented by Readme.md, not part of a published API
 #![allow(clippy::unwrap_used)] // tests/examples/benches may panic

@@ -32,9 +32,10 @@ pub use crate::service_traits::{ServiceConsumer, ServiceLifecycle, ServiceNamed}
 // side, registered once with `set_json_dispatcher`. Gated by `json`.
 #[cfg(feature = "json")]
 pub use crate::json::{
-    JSON_CALL_TIMEOUT, JsonCallError, JsonCallEvent, JsonCallStream, JsonDispatcher, JsonEventSink,
-    JsonInvoker, JsonInvokerFactory, JsonOutcome, JsonResult, JsonStreamEvent, JsonStreamResult,
-    dispatch_json, first_json, json_dispatcher, set_json_dispatcher, stream_json,
+    JSON_CALL_TIMEOUT, JsonArgInfo, JsonCallError, JsonCallEvent, JsonCallStream, JsonDispatcher,
+    JsonEventSink, JsonInvoker, JsonInvokerFactory, JsonMethodInfo, JsonOutcome, JsonResult,
+    JsonStreamEvent, JsonStreamResult, dispatch_json, first_json, json_dispatcher,
+    set_json_dispatcher, stream_json,
 };
 // Host answer to wire sample: the whole envelope dispatch, one line per method.
 #[cfg(feature = "json")]

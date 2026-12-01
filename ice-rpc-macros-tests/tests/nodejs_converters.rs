@@ -16,7 +16,7 @@
 #![allow(clippy::unwrap_used)] // tests/examples/benches may panic
 
 use ice_rpc::codegen::{
-    EventKind, JsonCallError, WireEvent, decode_aligned, first_json, serde_json,
+    EventKind, JsonCallError, JsonInvoker, WireEvent, decode_aligned, first_json, serde_json,
 };
 use ice_rpc::{Observable, ServiceInit};
 use ice_rpc_macros::service;
@@ -29,6 +29,7 @@ pub trait ConverterApi: Send + Sync + 'static {
     async fn echo(&self, text: String, count: i32) -> Observable<String, String>;
     async fn echo_text(&self, text: String) -> Observable<String, String>;
     async fn upload(&self, blob: Vec<u8>) -> Observable<(), String>;
+    async fn notify(&self, text: String);
 }
 
 /// A request built as the client would build it, then read back as JSON.
@@ -237,4 +238,42 @@ fn the_generated_json_view_follows_the_declaration() {
         declared.is_some(),
         "'upload' is declared and must be served"
     );
+}
+
+/// The generated `JsonInvoker::methods` describes the declaration, so the HTTP
+/// introspection routes and any other consumer see exactly what is exposed.
+#[test]
+fn the_generated_json_view_describes_its_declared_surface() {
+    let proxy = ConverterApiProxy::provide_json();
+    let methods = proxy.methods();
+
+    let echo = methods
+        .iter()
+        .find(|method| method.name == "echo")
+        .expect("echo is declared");
+    assert_eq!(
+        echo.args
+            .iter()
+            .map(|arg| (arg.name, arg.type_name))
+            .collect::<Vec<_>>(),
+        vec![("text", "String"), ("count", "i32")]
+    );
+    assert_eq!(echo.ok_type, "String");
+    assert_eq!(echo.err_type, "String");
+    assert!(!echo.oneway);
+
+    let upload = methods
+        .iter()
+        .find(|method| method.name == "upload")
+        .expect("upload is declared");
+    assert_eq!(upload.args[0].type_name, "Vec<u8>");
+
+    // A one-way method has no success or error payload: both are `()`.
+    let notify = methods
+        .iter()
+        .find(|method| method.name == "notify")
+        .expect("notify is declared");
+    assert!(notify.oneway);
+    assert_eq!(notify.ok_type, "()");
+    assert_eq!(notify.err_type, "()");
 }

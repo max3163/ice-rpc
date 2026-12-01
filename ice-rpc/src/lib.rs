@@ -268,6 +268,7 @@
 //! | `rt` | Execution facade, re-exported from `ice-rpc-rx`: `spawn`, `Spawner`, `sleep`, `block_on`, cancellation |
 //! | `types` | Protocol types (`RpcHeader`, `EventKind`, `WireEvent`) and the reactive vocabulary re-exported from `ice-rpc-rx` |
 //! | `transport` | Publish/subscribe transport: one channel per service, correlation by id, streaming bridge |
+//! | `http` | HTTP REST gateway: its handler, its configuration and the `trillium` re-export, for composing custom routes |
 //! | `channels_gateway` | Phoenix Channels gateway over WebSocket, mounted with the HTTP gateway |
 //! | `locator` | `ServiceLocator` : registration, lazy consumer proxies, lifecycle |
 //! | `codegen` | Internal contract for the generated code: wire types, provider primitives, constants, plumbing, dependency re-exports (doc-hidden) |
@@ -354,6 +355,13 @@ mod gateway_registry;
     feature = "http-tokio"
 ))]
 mod http_gateway;
+
+#[cfg(any(
+    feature = "http-threads",
+    feature = "http-smol",
+    feature = "http-tokio"
+))]
+pub mod http;
 
 #[cfg(any(
     feature = "channels-threads",
@@ -659,7 +667,7 @@ pub async fn start_http_server(
     feature = "channels-tokio"
 ))]
 pub use channels_gateway::{
-    ChannelsAuthorizer, ChannelsGatewayConfig, JoinContext, channels_handler,
+    ChannelsAuthorizer, ChannelsGatewayConfig, JoinContext, channels_handler, gateway_handler,
     start_channels_server, start_channels_server_with_config,
 };
 

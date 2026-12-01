@@ -99,12 +99,33 @@
 //! # CORS
 //!
 //! The gateway answers a browser preflight (`OPTIONS`) for an origin accepted by
-//! [`allowed_origin_domain()`], and echoes that origin in
-//! `Access-Control-Allow-Origin` on every response. The allowlist is still the
-//! `Origin` check below, so widening it remains a deployment decision. A page
-//! served from a custom scheme (`app://`, `file://`) must therefore either use a
-//! matching `ICE_HTTP_ALLOWED_ORIGIN` or go through the Phoenix Channels gateway,
+//! its [`OriginPolicy`], and echoes that origin in `Access-Control-Allow-Origin`
+//! on every response. The default policy is the historical domain allowlist, read
+//! from `ICE_HTTP_ALLOWED_ORIGIN`, so widening it remains a deployment decision.
+//! A page served from a custom scheme (`app://`, `file://`) must therefore either
+//! use a matching allowlist entry or go through the Phoenix Channels gateway,
 //! which has its own explicit origin policy.
+//!
+//! # Composition and configuration
+//!
+//! The gateway is also a trillium [`Handler`]: [`handler()`] builds it, so an
+//! application can mount its own routes next to the generated ones. The public
+//! surface lives in [`crate::http`], which re-exports `trillium` so a custom
+//! handler names the very same version.
+//!
+//! A handler mounted **before** the gateway runs first (authentication, logging,
+//! rate limiting). A handler mounted **after** it only runs when the gateway
+//! declines the request: [`Unmatched::Decline`] leaves an unmatched path
+//! untouched instead of answering `404`. That is what lets an application add
+//! `GET /health`, a static file route or a bespoke endpoint. The historical `404`
+//! remains the default, and [`HttpGatewayConfig`] also sets the bind address, the
+//! CORS policy ([`OriginPolicy`]) and whether the `/_rpc/...` routes are exposed
+//! ([`Introspection`]).
+//!
+//! A declined request is not claimed at all: the gateway applies neither its
+//! origin policy nor its CORS headers to it, so the handler that answers owns
+//! them. A path the gateway *does* serve is always checked against the origin
+//! policy, wherever the gateway sits in the handler list.
 
 // Each `http-*` feature brings its own trillium runtime adapter; the module is
 // compiled only when one of them is on.
@@ -114,47 +135,266 @@ use crate::json::{
 };
 use serde_json::Value;
 use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr};
 use trillium::{Conn, Handler, Method};
 
+/// How the gateway answers the `Origin` header of a cross-origin request.
+///
+/// A browser sends an `Origin` header on a cross-origin request; a non-browser
+/// client usually sends none and is never refused by an allowlist policy.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OriginPolicy {
+    /// Refuse an origin that matches no listed domain, and echo an accepted
+    /// origin in `Access-Control-Allow-Origin`.
+    ///
+    /// Each entry is a host domain: `example.com` accepts `https://example.com`
+    /// and any subdomain (`https://app.example.com`), but not
+    /// `https://evil-example.com`. An empty list refuses every `Origin`, which
+    /// leaves the gateway usable by non-browser clients only.
+    AllowDomains(Vec<String>),
+    /// Echo any request origin: the gateway refuses none.
+    ///
+    /// Convenient for a page served from an unknown host, but it disables the
+    /// origin check the default policy provides.
+    AllowAny,
+    /// Do not handle CORS at all: no preflight answer, no
+    /// `Access-Control-Allow-Origin` header, and no origin refusal.
+    ///
+    /// For a gateway behind a reverse proxy that owns the CORS policy.
+    Disabled,
+}
+
+/// Whether the gateway serves the read-only `/_rpc/...` routes.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Introspection {
+    /// `GET /_rpc/services` and `GET /_rpc/schema` describe the exposed surface.
+    Enabled,
+    /// The routes are not claimed; they follow the configured [`Unmatched`]
+    /// behavior. Use it when the surface must not be disclosed.
+    Disabled,
+}
+
+/// What the gateway answers for a request that matches none of its routes.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unmatched {
+    /// `404` with the JSON `E_UNKNOWN_ROUTE` body (the historical behavior).
+    NotFound,
+    /// Leave the connection untouched, so a handler mounted after the gateway
+    /// answers it.
+    ///
+    /// The gateway then claims only the paths it actually serves — including an
+    /// unknown service or an unknown method — and its origin policy does not
+    /// apply to the declined ones.
+    Decline,
+}
+
+/// Configuration of the HTTP REST gateway.
+///
+/// [`HttpGatewayConfig::new()`] reproduces the historical gateway: loopback
+/// binding, the `ICE_HTTP_ALLOWED_ORIGIN` domain allowlist (default
+/// `my-domain.com`), introspection enabled and a JSON `404` for an unknown
+/// route. The fields are private, so every value is set with a consuming builder
+/// method; a new field is therefore additive, not a breaking change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpGatewayConfig {
+    /// Address the server binds to.
+    bind: IpAddr,
+    /// How the `Origin` header is validated and echoed.
+    origin: OriginPolicy,
+    /// Whether the `/_rpc/...` routes are served.
+    introspection: Introspection,
+    /// What a request matching no route is answered with.
+    unmatched: Unmatched,
+}
+
+impl HttpGatewayConfig {
+    /// Builds the default configuration.
+    ///
+    /// The origin allowlist is read here, once: `ICE_HTTP_ALLOWED_ORIGIN` when it
+    /// names a domain, `my-domain.com` otherwise. Set an explicit
+    /// [`OriginPolicy`] to stop depending on the environment.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            bind: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            origin: OriginPolicy::AllowDomains(vec![allowed_origin_domain()]),
+            introspection: Introspection::Enabled,
+            unmatched: Unmatched::NotFound,
+        }
+    }
+
+    /// Sets the address the server binds to. Default: `127.0.0.1`.
+    ///
+    /// Keep the loopback default when the gateway fronts a local process; bind
+    /// a public address only behind a reverse proxy or a firewall.
+    #[must_use]
+    pub fn with_bind_address(mut self, address: IpAddr) -> Self {
+        self.bind = address;
+        self
+    }
+
+    /// Sets the CORS policy. See [`OriginPolicy`].
+    #[must_use]
+    pub fn with_origin_policy(mut self, policy: OriginPolicy) -> Self {
+        self.origin = policy;
+        self
+    }
+
+    /// Enables or disables the `/_rpc/...` introspection routes.
+    #[must_use]
+    pub fn with_introspection(mut self, introspection: Introspection) -> Self {
+        self.introspection = introspection;
+        self
+    }
+
+    /// Sets what a request matching no route is answered with.
+    ///
+    /// [`Unmatched::Decline`] is what makes composition possible; see the module
+    /// documentation.
+    #[must_use]
+    pub fn with_unmatched(mut self, unmatched: Unmatched) -> Self {
+        self.unmatched = unmatched;
+        self
+    }
+
+    /// Returns the address the server binds to.
+    #[must_use]
+    pub fn bind_address(&self) -> IpAddr {
+        self.bind
+    }
+}
+
+impl Default for HttpGatewayConfig {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Trillium handler implementing the `/{service}/{method}` REST routes.
+#[derive(Clone)]
 struct HttpGateway {
     registry: JsonInvokerRegistry,
+    config: HttpGatewayConfig,
+}
+
+impl HttpGateway {
+    /// Returns whether the gateway serves `path`, without calling the service.
+    ///
+    /// Only [`Unmatched::Decline`] asks: the answer decides whether a request is
+    /// left to the next handler. A manual invoker that declares no methods cannot
+    /// be checked ahead of time, so it counts as claimed and the dispatch below
+    /// reports the unknown method.
+    async fn is_claimed(&self, path: &str) -> bool {
+        if self.config.introspection == Introspection::Enabled
+            && introspection_route(path).is_some()
+        {
+            return true;
+        }
+        let Some((service, method)) = split_path(path) else {
+            return false;
+        };
+        let Some(invoker) = self.registry.get_or_create(&service).await else {
+            return false;
+        };
+        let methods = invoker.methods();
+        methods.is_empty() || methods.iter().any(|info| info.name == method.as_str())
+    }
+
+    /// Returns the refusal message for `origin`, or `None` when it is accepted.
+    fn origin_rejection(&self, origin: &str) -> Option<String> {
+        match &self.config.origin {
+            OriginPolicy::AllowAny | OriginPolicy::Disabled => None,
+            OriginPolicy::AllowDomains(domains) => {
+                if is_origin_allowed(origin, domains) {
+                    return None;
+                }
+                let accepted = if domains.is_empty() {
+                    "no origin is accepted".to_string()
+                } else {
+                    format!("accepted domains: {}", domains.join(", "))
+                };
+                Some(format!("Origin '{origin}' is not allowed ({accepted})."))
+            }
+        }
+    }
+
+    /// Adds the CORS response headers the configured policy asks for.
+    fn cors(&self, conn: Conn, origin: Option<&str>) -> Conn {
+        match &self.config.origin {
+            OriginPolicy::Disabled => conn,
+            OriginPolicy::AllowAny | OriginPolicy::AllowDomains(_) => match origin {
+                // `with_response_header` requires a value that lives as long as
+                // the response, so the accepted origin is owned here. The origin
+                // is echoed rather than replaced by `*`, so a credentialed
+                // request keeps working and a rejected origin never receives a
+                // permissive header.
+                Some(origin) => conn
+                    .with_response_header("access-control-allow-origin", origin.to_owned())
+                    .with_response_header("vary", "origin"),
+                None => conn,
+            },
+        }
+    }
+
+    /// Answers a browser preflight (`OPTIONS`) for the configured policy.
+    fn cors_preflight(&self, conn: Conn, origin: Option<&str>) -> Conn {
+        let conn = conn
+            .with_status(204)
+            .with_response_header("access-control-allow-methods", "GET, POST, OPTIONS")
+            .with_response_header(
+                "access-control-allow-headers",
+                "content-type, authorization",
+            )
+            .with_response_header("access-control-max-age", "600");
+        self.cors(conn, origin).halt()
+    }
+
+    /// Answers `404 E_UNKNOWN_ROUTE`, the historical answer for a path the
+    /// gateway does not serve.
+    fn unknown_route(&self, conn: Conn, origin: Option<&str>) -> Conn {
+        self.cors(
+            json_response(
+                conn,
+                404,
+                error_body(
+                    "E_UNKNOWN_ROUTE",
+                    "Invalid route. Expected URL format: /{service}/{method}",
+                ),
+            ),
+            origin,
+        )
+    }
 }
 
 impl Handler for HttpGateway {
     async fn run(&self, mut conn: Conn) -> Conn {
+        // A path the gateway does not serve is left untouched when the
+        // application asked for it, so the next handler in the list answers it—
+        // and owns its CORS headers. The check comes first so that a declined
+        // request never consumes its body nor receives a CORS header.
+        if self.config.unmatched == Unmatched::Decline && !self.is_claimed(conn.path()).await {
+            return conn;
+        }
+
         // Origin check. The header is the only browser-originated input here, so
         // it is validated once and reused for the CORS response headers.
         let origin = conn.request_headers().get_str("origin").map(str::to_string);
         if let Some(origin) = origin.as_deref()
-            && !is_origin_allowed(origin)
+            && let Some(message) = self.origin_rejection(origin)
         {
-            log::warn!(
-                "Origin rejected: '{}' (allowed domain: *.{})",
-                origin,
-                allowed_origin_domain()
-            );
-            return json_response(
-                conn,
-                403,
-                error_body(
-                    "E_UNAUTHORIZED",
-                    format!(
-                        "Origin '{origin}' is not allowed. Only the domain '{}' is accepted.",
-                        allowed_origin_domain()
-                    ),
-                ),
-            );
+            log::warn!("Origin rejected: '{origin}' ({message})");
+            return json_response(conn, 403, error_body("E_UNAUTHORIZED", message));
         }
 
         // A browser sends a preflight before a cross-origin POST with a JSON
         // body. Answering it is what makes the gateway usable from a Web page;
-        // without an Origin the request is not a browser preflight, so the
-        // historical 405 is preserved.
+        // without an Origin, or with CORS disabled, the historical 405 is kept.
         if matches!(conn.method(), Method::Options) {
-            return match origin.as_deref() {
-                Some(_) => cors_preflight(conn, origin.as_deref()),
-                None => json_response(
+            return match (&self.config.origin, origin.as_deref()) {
+                (OriginPolicy::Disabled, _) | (_, None) => json_response(
                     conn,
                     405,
                     error_body(
@@ -162,15 +402,18 @@ impl Handler for HttpGateway {
                         "Method not allowed. Use GET or POST.",
                     ),
                 ),
+                (_, Some(_)) => self.cors_preflight(conn, origin.as_deref()),
             };
         }
 
         // Introspection routes are read-only and named by the service table, not
         // by `/{service}/{method}`; they are matched before the split so `_rpc`
         // never looks like a service name.
-        if let Some(route) = introspection_route(conn.path()) {
+        if self.config.introspection == Introspection::Enabled
+            && let Some(route) = introspection_route(conn.path())
+        {
             if !matches!(conn.method(), Method::Get) {
-                return with_cors(
+                return self.cors(
                     json_response(
                         conn,
                         405,
@@ -185,19 +428,21 @@ impl Handler for HttpGateway {
             let filter = match introspection_filter(conn.querystring()) {
                 Ok(filter) => filter,
                 Err(message) => {
-                    return with_cors(
+                    return self.cors(
                         json_response(conn, 400, error_body("E_INVALID_ARGS", message)),
                         origin.as_deref(),
                     );
                 }
             };
             let body = match route {
-                Introspection::Services => introspection_services(&self.registry, &filter).await,
-                Introspection::Schema => introspection_schema(&self.registry, &filter).await,
+                IntrospectionRoute::Services => {
+                    introspection_services(&self.registry, &filter).await
+                }
+                IntrospectionRoute::Schema => introspection_schema(&self.registry, &filter).await,
             };
             return match body {
-                Ok(body) => with_cors(json_response(conn, 200, body), origin.as_deref()),
-                Err(failure) => with_cors(
+                Ok(body) => self.cors(json_response(conn, 200, body), origin.as_deref()),
+                Err(failure) => self.cors(
                     json_response(
                         conn,
                         failure.status,
@@ -208,18 +453,16 @@ impl Handler for HttpGateway {
             };
         }
 
+        // With introspection disabled the `/_rpc/...` paths are not routes at
+        // all: reporting them as an unknown service named `_rpc` would be
+        // misleading. `Unmatched::Decline` returned before this point, so only
+        // `Unmatched::NotFound` reaches the answer below.
+        if introspection_route(conn.path()).is_some() {
+            return self.unknown_route(conn, origin.as_deref());
+        }
+
         let Some((service, method)) = split_path(conn.path()) else {
-            return with_cors(
-                json_response(
-                    conn,
-                    404,
-                    error_body(
-                        "E_UNKNOWN_ROUTE",
-                        "Invalid route. Expected URL format: /{service}/{method}",
-                    ),
-                ),
-                origin.as_deref(),
-            );
+            return self.unknown_route(conn, origin.as_deref());
         };
 
         let response = match conn.method() {
@@ -234,7 +477,7 @@ impl Handler for HttpGateway {
                 let json_params = match parse_json_body(&body) {
                     Ok(value) => value,
                     Err(message) => {
-                        return with_cors(
+                        return self.cors(
                             json_response(conn, 400, error_body("E_INVALID_JSON", message)),
                             origin.as_deref(),
                         );
@@ -242,6 +485,8 @@ impl Handler for HttpGateway {
                 };
                 invoke_service(&self.registry, &service, &method, json_params, conn).await
             }
+            // The route exists and the verb is wrong; the answer still carries
+            // the CORS headers of the policy.
             _ => json_response(
                 conn,
                 405,
@@ -251,7 +496,7 @@ impl Handler for HttpGateway {
                 ),
             ),
         };
-        with_cors(response, origin.as_deref())
+        self.cors(response, origin.as_deref())
     }
 }
 
@@ -337,7 +582,7 @@ fn hex_value(b: u8) -> Option<u8> {
 
 /// The read-only introspection route matched by [`introspection_route`].
 #[derive(Clone, Copy)]
-enum Introspection {
+enum IntrospectionRoute {
     /// `GET /_rpc/services`: service names and method names.
     Services,
     /// `GET /_rpc/schema`: the full declared surface.
@@ -348,10 +593,10 @@ enum Introspection {
 ///
 /// The paths are matched before `/{service}/{method}` so a service named `_rpc`
 /// cannot shadow them. A trailing slash is accepted.
-fn introspection_route(path: &str) -> Option<Introspection> {
+fn introspection_route(path: &str) -> Option<IntrospectionRoute> {
     match path.trim_matches('/') {
-        "_rpc/services" => Some(Introspection::Services),
-        "_rpc/schema" => Some(Introspection::Schema),
+        "_rpc/services" => Some(IntrospectionRoute::Services),
+        "_rpc/schema" => Some(IntrospectionRoute::Schema),
         _ => None,
     }
 }
@@ -543,35 +788,6 @@ fn parse_json_body(body: &str) -> Result<Value, String> {
         .map_err(|error| format!("the request body is not valid JSON: {error}"))
 }
 
-/// Adds the CORS response headers for an origin accepted by the gateway.
-///
-/// The origin is echoed rather than replaced by `*`, so a credentialed request
-/// keeps working and an unauthorized origin never receives a permissive header.
-fn with_cors(conn: Conn, origin: Option<&str>) -> Conn {
-    match origin {
-        // `with_response_header` requires a value that lives as long as the
-        // response, so the accepted origin is owned here. A preflight or a JSON
-        // answer is one allocation; reading a rejected origin never allocates.
-        Some(origin) => conn
-            .with_response_header("access-control-allow-origin", origin.to_owned())
-            .with_response_header("vary", "origin"),
-        None => conn,
-    }
-}
-
-/// Answers a browser preflight (`OPTIONS`) for an accepted origin.
-fn cors_preflight(conn: Conn, origin: Option<&str>) -> Conn {
-    let conn = conn
-        .with_status(204)
-        .with_response_header("access-control-allow-methods", "GET, POST, OPTIONS")
-        .with_response_header(
-            "access-control-allow-headers",
-            "content-type, authorization",
-        )
-        .with_response_header("access-control-max-age", "600");
-    with_cors(conn, origin).halt()
-}
-
 /// Builds a JSON response with the given status code.
 fn json_response(conn: Conn, status: u16, value: Value) -> Conn {
     conn.with_response_header("content-type", "application/json")
@@ -706,11 +922,12 @@ async fn invoke_service(
     }
 }
 
-/// Allowed domain for the HTTP `Origin` header.
+/// Default domain of the HTTP `Origin` allowlist.
 ///
-/// If the `Origin` header is present, its value must match
-/// `*.{domain}` or `{domain}` exactly. Default: `"my-domain.com"`.
-/// Overridable via the `ICE_HTTP_ALLOWED_ORIGIN` environment variable.
+/// The historical single-domain policy: an `Origin` must name `{domain}` or one
+/// of its subdomains. Default: `"my-domain.com"`, overridable through the
+/// `ICE_HTTP_ALLOWED_ORIGIN` environment variable. [`HttpGatewayConfig::new()`]
+/// reads it; an explicit [`OriginPolicy`] never consults the environment.
 fn allowed_origin_domain() -> String {
     std::env::var("ICE_HTTP_ALLOWED_ORIGIN")
         .ok()
@@ -718,14 +935,12 @@ fn allowed_origin_domain() -> String {
         .unwrap_or_else(|| "my-domain.com".to_string())
 }
 
-/// Checks whether an `Origin` header value matches the allowed domain.
+/// Checks whether an `Origin` header value matches one of the allowed domains.
 ///
-///
-/// Extracts the host from the URL and checks that it ends with `.domain` or
-/// matches the domain exactly.
-fn is_origin_allowed(origin: &str) -> bool {
-    let allowed = allowed_origin_domain();
-
+/// The host of the origin is compared to each entry: an entry accepts its exact
+/// host and any subdomain of it. A scheme-less origin is accepted as a bare host,
+/// which is what a browser never sends but a test may.
+fn is_origin_allowed(origin: &str, domains: &[String]) -> bool {
     // Host of the origin URL ("https://sub.my-domain.com:8080" → "sub.my-domain.com").
     let host = origin
         .strip_prefix("https://")
@@ -742,22 +957,58 @@ fn is_origin_allowed(origin: &str) -> bool {
         return false;
     }
 
-    host == allowed || host.ends_with(&format!(".{}", allowed))
+    domains.iter().any(|domain| {
+        !domain.is_empty()
+            && (host == domain
+                || host
+                    .strip_suffix(domain.as_str())
+                    .is_some_and(|prefix| prefix.ends_with('.')))
+    })
 }
 
 /// Builds the REST handler over an existing invoker registry.
 ///
 /// The registry is shared with the Phoenix Channels gateway when both are
 /// mounted on the same server, so a service is instantiated once.
-pub(crate) fn http_handler(registry: JsonInvokerRegistry) -> impl Handler {
-    HttpGateway { registry }
+pub(crate) fn http_handler(
+    registry: JsonInvokerRegistry,
+    config: HttpGatewayConfig,
+) -> impl Handler {
+    HttpGateway { registry, config }
 }
 
-/// Serves a trillium handler on `127.0.0.1:{port}` until the global token fires.
+/// Builds the REST gateway handler with the default configuration.
+///
+/// The handler answers `/{service}/{method}` and the introspection routes, and it
+/// halts every response, so a handler mounted after it is never reached. Use
+/// [`HttpGatewayConfig::with_unmatched`] with [`Unmatched::Decline`] to compose it
+/// with other handlers on the same listener.
+///
+/// The public path is [`crate::http::handler`], which also re-exports `trillium`
+/// so a custom [`Handler`] names the same version.
+#[must_use]
+pub fn handler(factories: HashMap<&'static str, JsonInvokerFactory>) -> impl Handler {
+    handler_with_config(HttpGatewayConfig::new(), factories)
+}
+
+/// Builds the REST gateway handler with an explicit configuration.
+///
+/// See [`HttpGatewayConfig`] for the bind address, the CORS policy, the
+/// introspection routes and the unmatched-request behavior. The public path is
+/// [`crate::http::handler_with_config`].
+#[must_use]
+pub fn handler_with_config(
+    config: HttpGatewayConfig,
+    factories: HashMap<&'static str, JsonInvokerFactory>,
+) -> impl Handler {
+    http_handler(JsonInvokerRegistry::new(factories), config)
+}
+
+/// Serves a trillium handler on `{address}:{port}` until the global token fires.
 ///
 /// Both gateways use this function: REST alone, or REST composed with Phoenix
 /// Channels on the same listener.
-pub(crate) async fn serve_trillium(port: u16, handler: impl Handler) {
+pub(crate) async fn serve_trillium(address: IpAddr, port: u16, handler: impl Handler) {
     // Shutdown driven by the global token; Trillium's own signal handling is off.
     let swansong = trillium::Swansong::new();
     let signal_swansong = swansong.clone();
@@ -767,13 +1018,15 @@ pub(crate) async fn serve_trillium(port: u16, handler: impl Handler) {
         signal_swansong.shut_down().await;
     });
 
+    let host = address.to_string();
+
     // One runtime adapter per mode: `http-tokio`, or `http-smol` / `http-threads`
     // on `trillium-smol`.
     #[cfg(feature = "http-tokio")]
     {
         trillium_tokio::config()
             .with_port(port)
-            .with_host("127.0.0.1")
+            .with_host(&host)
             .without_signals()
             .with_swansong(swansong)
             .run_async(handler)
@@ -787,12 +1040,40 @@ pub(crate) async fn serve_trillium(port: u16, handler: impl Handler) {
     {
         trillium_smol::config()
             .with_port(port)
-            .with_host("127.0.0.1")
+            .with_host(&host)
             .without_signals()
             .with_swansong(swansong)
             .run_async(handler)
             .await;
     }
+}
+
+/// Serves a trillium handler on `127.0.0.1:{port}` until shutdown.
+///
+/// The public path is [`crate::http::serve`]. Use [`serve_on`] to bind another
+/// address, or [`serve_with_config`] to take it from an [`HttpGatewayConfig`].
+pub async fn serve(port: u16, handler: impl Handler) {
+    serve_on(IpAddr::V4(Ipv4Addr::LOCALHOST), port, handler).await;
+}
+
+/// Serves a trillium handler on `{address}:{port}` until shutdown.
+///
+/// The public path is [`crate::http::serve_on`]. This is the entry point of a
+/// server that composes REST with another transport, such as the Phoenix
+/// Channels gateway: pass the bind address that transport's configuration
+/// names.
+pub async fn serve_on(address: IpAddr, port: u16, handler: impl Handler) {
+    serve_trillium(address, port, handler).await;
+}
+
+/// Serves a trillium handler on the address configured by `config`, until
+/// shutdown.
+///
+/// The public path is [`crate::http::serve_with_config`]. The server stops when
+/// [`global_cancel_token`](crate::global_cancel_token) is cancelled, exactly as
+/// `start_http_server` does.
+pub async fn serve_with_config(config: &HttpGatewayConfig, port: u16, handler: impl Handler) {
+    serve_on(config.bind_address(), port, handler).await;
 }
 
 /// Starts the HTTP REST gateway server on the specified port.
@@ -802,29 +1083,25 @@ pub(crate) async fn serve_trillium(port: u16, handler: impl Handler) {
 /// automatically from the list of proxies.
 ///
 /// This function is async and **blocks** until the server stops
-/// (Ctrl+C or [`global_cancel_token`](crate::global_cancel_token)).
+/// (Ctrl+C or [`global_cancel_token`](crate::global_cancel_token)). Its
+/// configuration is the default [`HttpGatewayConfig`]; an application that also
+/// mounts its own routes uses [`crate::http::serve_with_config`].
 pub async fn start_http_server(port: u16, factories: HashMap<&'static str, JsonInvokerFactory>) {
+    let config = HttpGatewayConfig::new();
+    let address = config.bind_address();
     let registry = JsonInvokerRegistry::new(factories);
 
-    log::info!(
-        "🌐 ice-rpc HTTP REST gateway started on http://localhost:{}",
-        port
-    );
-    log::info!(
-        "   URL format : http://localhost:{}/{{service}}/{{method}}",
-        port
-    );
+    log::info!("🌐 ice-rpc HTTP REST gateway started on http://{address}:{port}");
+    log::info!("   URL format : http://{address}:{port}/{{service}}/{{method}}");
     log::info!("   Introspection : GET /_rpc/services and GET /_rpc/schema");
     log::info!(
-        "   Example GET  : curl http://localhost:{}/DatabaseService/get_user_age?name=Alice",
-        port
+        "   Example GET  : curl http://{address}:{port}/DatabaseService/get_user_age?name=Alice"
     );
     log::info!(
-        "   Example POST : curl -X POST http://localhost:{}/DatabaseService/get_person -H 'Content-Type: application/json' -d '{{\"nom\":\"Dupont\",\"prenom\":\"Jean\"}}'",
-        port
+        "   Example POST : curl -X POST http://{address}:{port}/DatabaseService/get_person -H 'Content-Type: application/json' -d '{{\"nom\":\"Dupont\",\"prenom\":\"Jean\"}}'"
     );
 
-    serve_trillium(port, http_handler(registry)).await;
+    serve_trillium(address, port, http_handler(registry, config)).await;
 
     log::info!("HTTP server stopped.");
 }
@@ -1010,15 +1287,15 @@ mod tests {
     fn introspection_route_recognizes_both_paths_and_a_trailing_slash() {
         assert!(matches!(
             introspection_route("/_rpc/services"),
-            Some(Introspection::Services)
+            Some(IntrospectionRoute::Services)
         ));
         assert!(matches!(
             introspection_route("_rpc/services/"),
-            Some(Introspection::Services)
+            Some(IntrospectionRoute::Services)
         ));
         assert!(matches!(
             introspection_route("/_rpc/schema"),
-            Some(Introspection::Schema)
+            Some(IntrospectionRoute::Schema)
         ));
         assert!(introspection_route("/_rpc/other").is_none());
         assert!(introspection_route("/Demo/ping").is_none());
@@ -1128,5 +1405,106 @@ mod tests {
         assert_eq!(failure.status, 404);
         assert_eq!(failure.code, "E_UNKNOWN_METHOD");
         assert!(failure.message.contains("missing"), "{}", failure.message);
+    }
+
+    #[test]
+    fn the_default_configuration_reproduces_the_historical_gateway() {
+        let config = HttpGatewayConfig::new();
+
+        assert_eq!(config.bind_address(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+        assert_eq!(
+            config.origin,
+            OriginPolicy::AllowDomains(vec![allowed_origin_domain()])
+        );
+        assert_eq!(config.introspection, Introspection::Enabled);
+        assert_eq!(config.unmatched, Unmatched::NotFound);
+    }
+
+    #[test]
+    fn the_builder_overrides_every_field() {
+        let config = HttpGatewayConfig::new()
+            .with_bind_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
+            .with_origin_policy(OriginPolicy::AllowAny)
+            .with_introspection(Introspection::Disabled)
+            .with_unmatched(Unmatched::Decline);
+
+        assert_eq!(config.bind_address(), IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+        assert_eq!(config.origin, OriginPolicy::AllowAny);
+        assert_eq!(config.introspection, Introspection::Disabled);
+        assert_eq!(config.unmatched, Unmatched::Decline);
+        assert_eq!(HttpGatewayConfig::default(), HttpGatewayConfig::new());
+    }
+
+    #[test]
+    fn an_origin_allowlist_matches_the_domain_and_its_subdomains() {
+        let domains = vec!["example.com".to_string()];
+
+        assert!(is_origin_allowed("https://example.com", &domains));
+        assert!(is_origin_allowed("http://app.example.com:8080", &domains));
+        assert!(is_origin_allowed("example.com", &domains));
+        assert!(!is_origin_allowed("https://evil-example.com", &domains));
+        assert!(!is_origin_allowed(
+            "https://example.com.evil.test",
+            &domains
+        ));
+    }
+
+    #[test]
+    fn an_empty_allowlist_refuses_every_origin() {
+        assert!(!is_origin_allowed("https://example.com", &[]));
+    }
+
+    #[test]
+    fn the_origin_rejection_follows_the_configured_policy() {
+        let allowlist = HttpGatewayConfig::new()
+            .with_origin_policy(OriginPolicy::AllowDomains(vec!["example.com".to_string()]));
+        let gateway = HttpGateway {
+            registry: demo_registry(),
+            config: allowlist,
+        };
+        let message = gateway
+            .origin_rejection("https://evil.test")
+            .expect("a foreign origin is refused");
+        assert!(message.contains("example.com"), "{message}");
+
+        let any = HttpGateway {
+            registry: demo_registry(),
+            config: HttpGatewayConfig::new().with_origin_policy(OriginPolicy::AllowAny),
+        };
+        assert!(any.origin_rejection("https://evil.test").is_none());
+
+        let disabled = HttpGateway {
+            registry: demo_registry(),
+            config: HttpGatewayConfig::new().with_origin_policy(OriginPolicy::Disabled),
+        };
+        assert!(disabled.origin_rejection("https://evil.test").is_none());
+    }
+
+    #[test]
+    fn declining_claims_only_the_served_paths() {
+        let gateway = HttpGateway {
+            registry: demo_registry(),
+            config: HttpGatewayConfig::new().with_unmatched(Unmatched::Decline),
+        };
+        let is_claimed = |path: &str| crate::rt::test_block_on(gateway.is_claimed(path));
+
+        assert!(is_claimed("/_rpc/services"));
+        assert!(is_claimed("/Demo/ping"));
+        assert!(!is_claimed("/Demo/missing"));
+        assert!(!is_claimed("/Missing/ping"));
+        assert!(!is_claimed("/health"));
+    }
+
+    #[test]
+    fn disabling_introspection_makes_its_routes_unclaimed() {
+        let gateway = HttpGateway {
+            registry: demo_registry(),
+            config: HttpGatewayConfig::new().with_introspection(Introspection::Disabled),
+        };
+
+        assert!(!crate::rt::test_block_on(
+            gateway.is_claimed("/_rpc/services")
+        ));
+        assert!(crate::rt::test_block_on(gateway.is_claimed("/Demo/ping")));
     }
 }

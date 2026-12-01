@@ -150,6 +150,8 @@ ice-rpc/                        ← Main crate (library + runtime)
 │   │   └── inventory.rs        ← nodes / services / file-layout inventory
 │   ├── http_gateway.rs         ← HTTP REST gateway (trillium) : exposes the services
 │   │                              via GET/POST on /{service}/{method}
+│   ├── http.rs                 ← public composition surface of the gateway: its
+│   │                              handler, its configuration, the trillium re-export
 │   ├── locator.rs              ← ServiceLocator (register/get + Kahn topological
 │   │                              initialization order)
 │   ├── service_traits.rs       ← ServiceLifecycle / ServiceNamed / ServiceInit
@@ -1154,7 +1156,7 @@ The trillium handler checks the HTTP `Origin` header to prevent unauthorized cro
 - **Present** : the value must match `*.{domain}` or `{domain}` exactly
 - **Non-conforming** : `403 Forbidden`
 
-The allowed domain is configurable via the `ICE_HTTP_ALLOWED_ORIGIN` environment variable (default : `"my-domain.com"`).
+The allowed domain is configurable via the `ICE_HTTP_ALLOWED_ORIGIN` environment variable (default : `"my-domain.com"`). `HttpGatewayConfig::with_origin_policy` replaces that default with an explicit domain list (`OriginPolicy::AllowDomains`), accepts every origin (`AllowAny`), or leaves CORS to a reverse proxy (`Disabled`).
 
 ```bash
 # Allow requests from example.com and *.example.com
@@ -1193,6 +1195,39 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 - The gateway consumes the other ice-rpc services of the process through the `ServiceLocator`
 - The shutdown is graceful : the trillium server stops cleanly via [`global_cancel_token()`](ice-rpc/src/lib.rs)
 - The logs display example URLs at startup
+
+**Custom handlers and configuration :**
+
+The gateway is a trillium handler, so a deployment can mount its own routes on the same listener through `ice_rpc::http`. A handler mounted **before** the gateway runs first (authentication, logging, rate limiting); one mounted **after** it only runs for a path the gateway declined, which is what `Unmatched::Decline` enables.
+
+```rust
+use ice_rpc::http::{self, HttpGatewayConfig, Unmatched};
+use ice_rpc::http::trillium::{Conn, Handler};
+
+#[derive(Clone)]
+struct Health;
+
+impl Handler for Health {
+    async fn run(&self, conn: Conn) -> Conn {
+        if conn.path() == "/health" {
+            conn.ok("healthy")
+        } else {
+            // Not ours: the next handler in the tuple runs.
+            conn
+        }
+    }
+}
+
+let config = HttpGatewayConfig::new().with_unmatched(Unmatched::Decline);
+let gateway = http::handler_with_config(config.clone(), factories);
+http::serve_with_config(&config, 8080, (Health, gateway)).await;
+```
+
+- A declined path bypasses the gateway's origin policy, so the handler that answers owns its CORS headers; a path the gateway serves always goes through the policy.
+- `HttpGatewayConfig` also sets the bind address (`with_bind_address`) and whether `/_rpc/services` and `/_rpc/schema` are exposed (`with_introspection`).
+- `ice_rpc::http` re-exports `trillium`, so a custom handler names the same version the gateway is built against.
+- The Phoenix Channels gateway composes the same way: `ice_rpc::gateway_handler` returns one handler serving `{path}/websocket` to Phoenix and REST everywhere else — the socket path is routed first, so a handshake on any other path cannot upgrade — and `ice_rpc::http::serve_on(config.bind_address(), port, handler)` runs it on the address `ChannelsGatewayConfig` names.
+- The unchanged path remains `start_http_gateway!` / `start_channels_gateway!`, whose behavior is exactly the default configuration.
 
 ### 13.7. Code generation — `impl JsonInvoker`
 

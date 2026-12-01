@@ -48,10 +48,32 @@
 //! [`ChannelsGatewayConfig::allow_any_origin`] is the explicit opt-out for
 //! tests, a custom scheme or a deployment whose public origin differs from the
 //! `Host` the gateway receives.
+//!
+//! # Composition
+//!
+//! [`gateway_handler`] builds the complete gateway — Phoenix Channels on
+//! `{path}/websocket`, the REST routes everywhere else — as a plain trillium
+//! [`Handler`], so an application can mount its own routes next to it:
+//!
+//! ```rust,ignore
+//! let config = ice_rpc::ChannelsGatewayConfig::new();
+//! let gateway = ice_rpc::gateway_handler(
+//!     ice_rpc::http::HttpGatewayConfig::new().with_unmatched(ice_rpc::http::Unmatched::Decline),
+//!     config.clone(),
+//!     factories,
+//! );
+//! ice_rpc::http::serve_on(config.bind_address(), 8080, (my_routes, gateway)).await;
+//! ```
+//!
+//! The socket path is routed **before** the REST handler runs. That ordering is
+//! what keeps a WebSocket handshake on any other path from reaching the Phoenix
+//! handler: `trillium-channels` upgrades whatever path it is run on, so the path
+//! filter has to happen first. [`crate::http::Unmatched::Decline`] makes the REST
+//! part leave the paths it does not serve to the handlers mounted after it.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
@@ -60,6 +82,7 @@ use trillium_channels::{ChannelConn, ChannelEvent, ChannelHandler, channel};
 
 use crate::CancellationToken;
 use crate::gateway_registry::JsonInvokerRegistry;
+use crate::http_gateway::HttpGatewayConfig;
 use crate::json::{
     JsonCallError, JsonEventSink, JsonInvokerFactory, JsonOutcome, JsonStreamEvent, first_json,
 };
@@ -73,6 +96,12 @@ pub struct ChannelsGatewayConfig {
     /// Defaults to `/socket`. The gateway routes `{path}/websocket` because the
     /// Phoenix JavaScript client appends that suffix itself.
     pub path: Cow<'static, str>,
+    /// Address the server binds to.
+    ///
+    /// Defaults to `127.0.0.1`. [`start_channels_server_with_config`] binds it;
+    /// a server the application composes itself passes
+    /// [`Self::bind_address`] to [`crate::http::serve_on`].
+    pub bind: IpAddr,
     /// Exact origins allowed to open the WebSocket and join a topic.
     ///
     /// The allowlist is applied to the handshake by `trillium-websockets`, so a
@@ -118,12 +147,29 @@ impl ChannelsGatewayConfig {
     pub fn new() -> Self {
         Self {
             path: Cow::Borrowed("/socket"),
+            bind: IpAddr::V4(Ipv4Addr::LOCALHOST),
             allowed_origins: Vec::new(),
             allow_any_origin: false,
             max_calls_per_channel: 32,
             stream_buffer: 16,
             authorizer: None,
         }
+    }
+
+    /// Sets the address the server binds to. Default: `127.0.0.1`.
+    ///
+    /// Keep the loopback default when the gateway fronts a local process; bind a
+    /// public address only behind a reverse proxy or a firewall.
+    #[must_use]
+    pub fn with_bind_address(mut self, address: IpAddr) -> Self {
+        self.bind = address;
+        self
+    }
+
+    /// Returns the address the server binds to.
+    #[must_use]
+    pub fn bind_address(&self) -> IpAddr {
+        self.bind
     }
 
     /// Returns the WebSocket route the Phoenix client actually requests.
@@ -232,7 +278,12 @@ pub async fn start_channels_server(
 /// Starts REST and Phoenix Channels with an explicit gateway configuration.
 ///
 /// The REST routes and the Phoenix handler share one invoker registry, so a
-/// service's JSON view is created once whatever transport calls it.
+/// service's JSON view is created once whatever transport calls it. The server
+/// binds [`ChannelsGatewayConfig::bind`] and stops when
+/// [`global_cancel_token`](crate::global_cancel_token) is cancelled.
+///
+/// An application that needs more than these two transports composes
+/// [`gateway_handler`] itself and serves it with [`crate::http::serve_on`].
 pub async fn start_channels_server_with_config(
     port: u16,
     config: ChannelsGatewayConfig,
@@ -240,21 +291,18 @@ pub async fn start_channels_server_with_config(
 ) {
     let mut topics: Vec<&'static str> = factories.keys().copied().collect();
     topics.sort_unstable();
-    let registry = JsonInvokerRegistry::new(factories);
-    let http = crate::http_gateway::http_handler(registry.clone());
-    let channels = phoenix_channel(config.clone(), registry);
+    let address = config.bind_address();
     let socket_path = config.websocket_path();
-    let handler = RpcGateway {
-        http,
-        channels,
-        socket_path: socket_path.clone(),
-    };
-
-    log::info!(
-        "🔌 ice-rpc Phoenix Channels gateway mounted at ws://127.0.0.1:{}{}",
-        port,
-        socket_path
+    let handler = gateway_handler(
+        // The REST routes keep the historical configuration: the origin
+        // allowlist of `HttpGatewayConfig::new()`, introspection on, and a JSON
+        // 404 for an unmatched path.
+        HttpGatewayConfig::new(),
+        config.clone(),
+        factories,
     );
+
+    log::info!("🔌 ice-rpc Phoenix Channels gateway mounted at ws://{address}:{port}{socket_path}");
     log::info!(
         "   endpoint: '{}', topics: {}",
         config.path,
@@ -279,8 +327,50 @@ pub async fn start_channels_server_with_config(
         );
     }
 
-    crate::http_gateway::serve_trillium(port, handler).await;
+    crate::http_gateway::serve_trillium(address, port, handler).await;
     log::info!("Phoenix Channels server stopped.");
+}
+
+/// Builds the complete gateway: Phoenix Channels on `{path}/websocket`, the REST
+/// routes on every other path, over one listener.
+///
+/// `http_config` configures the REST part exactly as
+/// [`crate::http::handler_with_config`] does, and `channels_config` the WebSocket
+/// part. Both share one invoker registry, so a service's JSON view is created
+/// once whatever transport calls it.
+///
+/// The socket path is routed **before** the REST handler runs, which is what
+/// keeps a WebSocket handshake on any other path from reaching the Phoenix
+/// handler: `trillium-channels` upgrades whatever path it is run on.
+///
+/// The result is an ordinary trillium [`Handler`]. With
+/// [`crate::http::Unmatched::Decline`] in `http_config`, a handler mounted after
+/// it answers the paths neither transport serves:
+///
+/// ```rust,ignore
+/// let config = ChannelsGatewayConfig::new();
+/// let gateway = gateway_handler(
+///     HttpGatewayConfig::new().with_unmatched(Unmatched::Decline),
+///     config.clone(),
+///     factories,
+/// );
+/// ice_rpc::http::serve_on(config.bind_address(), 8080, (my_routes, gateway)).await;
+/// ```
+#[must_use]
+pub fn gateway_handler(
+    http_config: HttpGatewayConfig,
+    channels_config: ChannelsGatewayConfig,
+    factories: HashMap<&'static str, JsonInvokerFactory>,
+) -> impl Handler {
+    let registry = JsonInvokerRegistry::new(factories);
+    let http = crate::http_gateway::http_handler(registry.clone(), http_config);
+    let channels = phoenix_channel(channels_config.clone(), registry);
+    let socket_path = channels_config.websocket_path();
+    RpcGateway {
+        http,
+        channels,
+        socket_path,
+    }
 }
 
 /// Routes the WebSocket path to the channel handler and everything else to REST.
@@ -918,6 +1008,22 @@ mod tests {
 
         config.path = Cow::Borrowed("/rpc/");
         assert_eq!(config.websocket_path(), "/rpc/websocket");
+    }
+
+    #[test]
+    fn the_default_bind_address_is_loopback() {
+        assert_eq!(
+            ChannelsGatewayConfig::new().bind_address(),
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        );
+    }
+
+    #[test]
+    fn with_bind_address_overrides_the_default() {
+        let config =
+            ChannelsGatewayConfig::new().with_bind_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+
+        assert_eq!(config.bind_address(), IpAddr::V4(Ipv4Addr::UNSPECIFIED));
     }
 
     #[test]

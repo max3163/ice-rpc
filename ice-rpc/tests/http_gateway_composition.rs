@@ -1,0 +1,292 @@
+//! End-to-end test of the HTTP gateway composition surface.
+//!
+//! The gateway is mounted with `ice_rpc::http::handler_with_config` and
+//! [`Unmatched::Decline`], next to two custom trillium handlers: one answering
+//! `/health` before the gateway, and one final fallback. The test asserts that
+//! the generated routes, the introspection routes and the custom ones coexist on
+//! one listener, and that a second server honours the CORS, introspection and
+//! bind-address configuration.
+//!
+//! The requests are written over a raw TCP socket, so the test needs no HTTP
+//! client dependency and observes the response headers directly.
+
+#![cfg(feature = "http-tokio")]
+#![allow(clippy::unwrap_used)] // tests may panic
+
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+
+use ice_rpc::codegen::serde_json::{Value, json};
+use ice_rpc::http::trillium::{Conn, Handler};
+use ice_rpc::http::{self, HttpGatewayConfig, Introspection, OriginPolicy, Unmatched};
+use ice_rpc::json::{
+    JsonCallError, JsonEventSink, JsonInvoker, JsonInvokerFactory, JsonMethodInfo, JsonStreamEvent,
+};
+
+/// The declared surface of [`MockInvoker`], which [`Unmatched::Decline`] reads to
+/// tell a known method from an unknown one.
+static MOCK_METHODS: &[JsonMethodInfo] = &[
+    JsonMethodInfo::new("echo", &[], "bool", "String", false),
+    JsonMethodInfo::new("fail", &[], "bool", "String", false),
+];
+
+/// The JSON view of the single service the gateways expose.
+struct MockInvoker;
+
+#[ice_rpc::codegen::async_trait::async_trait]
+impl JsonInvoker for MockInvoker {
+    fn service_name(&self) -> &'static str {
+        "MockService"
+    }
+
+    fn methods(&self) -> &'static [JsonMethodInfo] {
+        MOCK_METHODS
+    }
+
+    async fn invoke_json_stream(
+        &self,
+        method: &str,
+        _args: Value,
+        sink: JsonEventSink,
+    ) -> Option<()> {
+        match method {
+            "echo" => {
+                if !sink
+                    .send(JsonStreamEvent::Next(json!({ "ok": true })))
+                    .await
+                {
+                    return Some(());
+                }
+                let _ = sink.send(JsonStreamEvent::Complete).await;
+                Some(())
+            }
+            "fail" => {
+                let _ = sink.fail(JsonCallError::Business("no".to_string())).await;
+                Some(())
+            }
+            _ => None,
+        }
+    }
+}
+
+fn factory() -> Arc<dyn JsonInvoker> {
+    Arc::new(MockInvoker)
+}
+
+fn factories() -> HashMap<&'static str, JsonInvokerFactory> {
+    HashMap::from([("MockService", factory as JsonInvokerFactory)])
+}
+
+/// A custom handler answering one endpoint and declining every other path.
+#[derive(Clone)]
+struct Health;
+
+impl Handler for Health {
+    async fn run(&self, conn: Conn) -> Conn {
+        if conn.path() == "/health" {
+            conn.ok("healthy")
+        } else {
+            // Not ours: the next handler in the tuple runs.
+            conn
+        }
+    }
+}
+
+/// The last handler of the list: what a declined request ends on.
+#[derive(Clone)]
+struct NoRoute;
+
+impl Handler for NoRoute {
+    async fn run(&self, conn: Conn) -> Conn {
+        conn.with_status(404).with_body("no route").halt()
+    }
+}
+
+/// The parsed answer of one raw HTTP/1.1 exchange.
+struct Response {
+    /// The numeric status code.
+    status: u16,
+    /// The header block, lowercased for case-insensitive assertions.
+    head: String,
+    /// The body, read to EOF because the request asked for `Connection: close`.
+    body: String,
+}
+
+/// Performs one request over a fresh TCP connection.
+async fn request(port: u16, method: &str, path: &str, origin: Option<&str>) -> Response {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let mut stream = tokio::net::TcpStream::connect(address)
+        .await
+        .expect("the gateway accepts the connection");
+    let origin_header = origin
+        .map(|origin| format!("Origin: {origin}\r\n"))
+        .unwrap_or_default();
+    let request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{origin_header}Connection: close\r\nContent-Length: 0\r\n\r\n"
+    );
+    stream
+        .write_all(request.as_bytes())
+        .await
+        .expect("the gateway reads the request");
+    let mut raw = String::new();
+    stream
+        .read_to_string(&mut raw)
+        .await
+        .expect("the gateway answers");
+
+    let (head, body) = raw.split_once("\r\n\r\n").unwrap_or((raw.as_str(), ""));
+    let status = head
+        .split_whitespace()
+        .nth(1)
+        .and_then(|status| status.parse().ok())
+        .expect("an HTTP status line");
+    Response {
+        status,
+        head: head.to_ascii_lowercase(),
+        body: body.to_string(),
+    }
+}
+
+/// Returns a port that was free a moment ago.
+fn free_port() -> u16 {
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
+    probe.local_addr().expect("the probe address").port()
+}
+
+/// Waits until the server on `port` accepts a connection.
+async fn wait_for(port: u16) {
+    for _ in 0..100 {
+        if tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+            .await
+            .is_ok()
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the gateway did not start on port {port}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn custom_handlers_and_the_configuration_compose_with_the_rest_routes() {
+    // Server 1: custom routes on both sides of the gateway, decline mode.
+    let compose_port = free_port();
+    let compose_config = HttpGatewayConfig::new()
+        .with_unmatched(Unmatched::Decline)
+        .with_bind_address(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    let compose_server = {
+        let config = compose_config.clone();
+        tokio::spawn(async move {
+            let gateway = http::handler_with_config(config.clone(), factories());
+            http::serve_with_config(&config, compose_port, (Health, gateway, NoRoute)).await;
+        })
+    };
+
+    // Server 2: introspection off, any origin, decline mode, and the loopback
+    // address spelled as a parsed value instead of the constant.
+    let policy_port = free_port();
+    let policy_config = HttpGatewayConfig::new()
+        .with_introspection(Introspection::Disabled)
+        .with_origin_policy(OriginPolicy::AllowAny)
+        .with_unmatched(Unmatched::Decline)
+        .with_bind_address("127.0.0.1".parse().expect("a valid address"));
+    let policy_server = {
+        let config = policy_config.clone();
+        tokio::spawn(async move {
+            let gateway = http::handler_with_config(config.clone(), factories());
+            http::serve_with_config(&config, policy_port, (gateway, NoRoute)).await;
+        })
+    };
+
+    let result = tokio::time::timeout(Duration::from_secs(10), async {
+        wait_for(compose_port).await;
+        wait_for(policy_port).await;
+
+        // A custom route mounted before the gateway wins.
+        let health = request(compose_port, "GET", "/health", None).await;
+        assert_eq!(health.status, 200);
+        assert_eq!(health.body, "healthy");
+
+        // The generated route still works.
+        let call = request(compose_port, "GET", "/MockService/echo", None).await;
+        assert_eq!(call.status, 200);
+        assert!(call.body.contains("\"status\":\"ok\""), "{}", call.body);
+
+        // Introspection is claimed by the gateway...
+        let services = request(compose_port, "GET", "/_rpc/services", None).await;
+        assert_eq!(services.status, 200);
+        assert!(services.body.contains("MockService"), "{}", services.body);
+
+        // ...while a path it does not serve reaches the fallback after it.
+        let unknown_route = request(compose_port, "GET", "/nope", None).await;
+        assert_eq!(unknown_route.status, 404);
+        assert_eq!(unknown_route.body, "no route");
+
+        // An unknown service and an unknown method are declined too: the
+        // gateway claims only what it can actually serve.
+        let unknown_service = request(compose_port, "GET", "/Missing/echo", None).await;
+        assert_eq!(unknown_service.status, 404);
+        assert_eq!(unknown_service.body, "no route");
+        let unknown_method = request(compose_port, "GET", "/MockService/nope", None).await;
+        assert_eq!(unknown_method.status, 404);
+        assert_eq!(unknown_method.body, "no route");
+
+        // The default allowlist refuses a foreign origin on a served path.
+        let refused = request(
+            compose_port,
+            "GET",
+            "/MockService/echo",
+            Some("https://evil.example.com"),
+        )
+        .await;
+        assert_eq!(refused.status, 403);
+        assert!(refused.body.contains("E_UNAUTHORIZED"), "{}", refused.body);
+
+        // A declined path is never checked: the custom handler owns its policy.
+        let custom_foreign = request(
+            compose_port,
+            "GET",
+            "/health",
+            Some("https://evil.example.com"),
+        )
+        .await;
+        assert_eq!(custom_foreign.status, 200);
+
+        // A business error keeps its stable 400 code.
+        let business = request(compose_port, "GET", "/MockService/fail", None).await;
+        assert_eq!(business.status, 400);
+        assert!(business.body.contains("E_BUSINESS"), "{}", business.body);
+
+        // Introspection disabled: the routes fall through to the fallback.
+        let hidden = request(policy_port, "GET", "/_rpc/services", None).await;
+        assert_eq!(hidden.status, 404);
+        assert_eq!(hidden.body, "no route");
+
+        // Any origin is echoed on a served path.
+        let any_origin = request(
+            policy_port,
+            "GET",
+            "/MockService/echo",
+            Some("https://evil.example.com"),
+        )
+        .await;
+        assert_eq!(any_origin.status, 200);
+        assert!(
+            any_origin
+                .head
+                .contains("access-control-allow-origin: https://evil.example.com"),
+            "{}",
+            any_origin.head
+        );
+    })
+    .await;
+
+    ice_rpc::global_cancel_token().cancel();
+    let _ = compose_server.await;
+    let _ = policy_server.await;
+    result.expect("the composition test completes before the timeout");
+}

@@ -36,7 +36,12 @@ From a single `#[service]`-annotated trait, the procedural macro generates the e
   called**: a service crate enables `json` when a binary of the build serves or
   hosts it, and the link step drops the half that binary never reaches. The host
   block is reachable only from `Proxy::provide_json()`, so a gateway that never
-  constructs such a proxy carries none of it. Measured on the demo services
+  constructs such a proxy carries none of it. Each service also submits its view
+  into the link-time `JSON_VIEWS` registry, so `ServiceLocator::json_view(name)`,
+  `json_method(service, method)` and `invoke_json(service, method, args)` resolve
+  the surface and dispatch the call by name without a gateway-maintained list;
+  an unknown pair is optionally handed to a `JsonFallback` as a `{ service,
+method, args }` envelope. Measured on the demo services
   (7 services, 13 methods): with the same `json` feature, the binary is **129 KB
   smaller** than before the split, and a build with no JSON at all carries none
   of it. The `Value` is an in-memory, transport-neutral representation: the

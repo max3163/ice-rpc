@@ -277,3 +277,117 @@ fn the_generated_json_view_describes_its_declared_surface() {
     assert_eq!(notify.ok_type, "()");
     assert_eq!(notify.err_type, "()");
 }
+
+/// The JSON view is submitted at link time, so the locator resolves it by name —
+/// without any gateway-maintained `name → factory` list.
+#[test]
+fn the_json_view_is_resolvable_by_name_through_the_locator() {
+    let locator = ice_rpc::ServiceLocator::global();
+
+    // The declaration alone answers "what does this service expect?", which is
+    // the name → type mapping a generic consumer needs before calling anything.
+    let methods = locator
+        .json_methods("ConverterDemo")
+        .expect("the linked service must describe itself by name");
+    let echo = methods
+        .iter()
+        .find(|method| method.name == "echo")
+        .expect("echo is declared");
+    assert_eq!(
+        echo.args
+            .iter()
+            .map(|arg| (arg.name, arg.type_name))
+            .collect::<Vec<_>>(),
+        vec![("text", "String"), ("count", "i32")]
+    );
+
+    // The view itself is built through the generated `consume()` factory, so it
+    // needs no provider, exactly as a gateway exposes it from startup.
+    let view = ice_rpc::rt::test_block_on(locator.json_view("ConverterDemo"))
+        .expect("the linked view must build by name");
+    assert_eq!(view.service_name(), "ConverterDemo");
+
+    // The blocking twin shares the same cache entry.
+    let again = locator
+        .json_view_blocking("ConverterDemo")
+        .expect("the cached view must be returned");
+    assert!(
+        std::sync::Arc::ptr_eq(&view, &again),
+        "a second lookup must reuse the cached view"
+    );
+
+    assert!(
+        locator.json_view_blocking("NotLinked").is_none(),
+        "an unknown name must not build a view"
+    );
+}
+
+/// The `(service, method)` lookup names the exact declaration, and the locator
+/// routes an unknown call to the configured fallback envelope.
+#[test]
+fn the_locator_resolves_one_method_and_routes_unknown_calls_to_the_fallback() {
+    let locator = ice_rpc::ServiceLocator::global();
+
+    let echo = locator
+        .json_method("ConverterDemo", "echo")
+        .expect("the declared method must be found by name");
+    assert_eq!(
+        echo.args
+            .iter()
+            .map(|arg| (arg.name, arg.type_name))
+            .collect::<Vec<_>>(),
+        vec![("text", "String"), ("count", "i32")]
+    );
+    assert!(locator.json_method("ConverterDemo", "nope").is_none());
+    assert!(locator.json_method("NotLinked", "echo").is_none());
+
+    // The envelope handed to the fallback is one JSON string with the three
+    // documented fields, like the Phoenix Channels fallback.
+    let envelope =
+        ice_rpc::json::JsonFallback::envelope("Missing", "do_it", serde_json::json!({ "id": 7 }));
+    let parsed: serde_json::Value =
+        serde_json::from_str(&envelope).expect("the envelope must be a JSON document");
+    assert_eq!(parsed["service"], "Missing");
+    assert_eq!(parsed["method"], "do_it");
+    assert_eq!(parsed["args"], serde_json::json!({ "id": 7 }));
+
+    // Without a fallback, an unknown call is "not routable", not a failure.
+    let unknown =
+        ice_rpc::rt::test_block_on(locator.invoke_json("NotLinked", "nope", serde_json::json!({})));
+    assert!(unknown.is_none());
+
+    // A configured fallback that is not linked is a configuration failure, not
+    // an unknown method — and it fails before touching the bus.
+    let fallback = ice_rpc::json::JsonFallback::new("NotLinkedFallback", "handle");
+    ice_rpc::rt::test_block_on(locator.set_json_fallback(Some(fallback)));
+    assert_eq!(
+        ice_rpc::rt::test_block_on(locator.json_fallback()),
+        Some(fallback)
+    );
+    let routed =
+        ice_rpc::rt::test_block_on(locator.invoke_json("NotLinked", "nope", serde_json::json!({})));
+    match routed.expect("a configured fallback must answer") {
+        Err(ice_rpc::json::JsonCallError::Transport(message)) => {
+            assert!(message.contains("NotLinkedFallback"), "{message}");
+        }
+        other => panic!("a missing fallback service is a transport failure: {other:?}"),
+    }
+
+    // The streaming entry point reports the same failure through its sink.
+    let (sink, receiver) = ice_rpc::json::JsonEventSink::bounded(1);
+    ice_rpc::rt::test_block_on(locator.invoke_json_stream(
+        "NotLinked",
+        "nope",
+        serde_json::json!({}),
+        sink,
+    ))
+    .expect("the unknown call reached the fallback");
+    match ice_rpc::rt::test_block_on(receiver.recv()) {
+        Ok(ice_rpc::json::JsonStreamEvent::Failed(ice_rpc::json::JsonCallError::Transport(
+            message,
+        ))) => assert!(message.contains("NotLinkedFallback"), "{message}"),
+        other => panic!("the sink must carry the fallback failure: {other:?}"),
+    }
+
+    ice_rpc::rt::test_block_on(locator.set_json_fallback(None));
+}

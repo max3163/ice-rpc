@@ -235,6 +235,16 @@ pub fn gen_json_invoker_impl(input: &JsonGenInput<'_>) -> TokenStream {
         ..
     } = input;
 
+    // One static per proxy: the linker collects them into `JSON_VIEWS`, and the
+    // locator resolves a view by name without any gateway-maintained list.
+    let registration_name = Ident::new(
+        &format!(
+            "__ICE_RPC_JSON_VIEW_{}",
+            proxy_name.to_string().to_uppercase()
+        ),
+        proc_macro2::Span::call_site(),
+    );
+
     let call_helpers: Vec<TokenStream> = methods.iter().map(gen_invoker_call_helper).collect();
     let stream_helpers: Vec<TokenStream> = methods.iter().map(gen_invoker_stream_helper).collect();
     let stream_arms: Vec<TokenStream> = methods.iter().map(gen_invoker_stream_arm).collect();
@@ -307,6 +317,20 @@ pub fn gen_json_invoker_impl(input: &JsonGenInput<'_>) -> TokenStream {
                 Some(())
             }
         }
+
+        // The link-time view: `ServiceLocator::json_view(name)` builds it from
+        // here, so no gateway maintains its own name → factory list. `consume()`
+        // answers without a provider, exactly as a gateway does.
+        #[allow(dead_code)]
+        #[ice_rpc::codegen::linkme::distributed_slice(ice_rpc::codegen::JSON_VIEWS)]
+        #[linkme(crate = ice_rpc::codegen::linkme)]
+        static #registration_name: ice_rpc::codegen::JsonViewRegistration =
+            ice_rpc::codegen::JsonViewRegistration::new(
+                <#proxy_name as ice_rpc::codegen::ServiceNamed>::SERVICE_NAME,
+                #proxy_name::JSON_METHODS,
+                || #proxy_name::consume()
+                    as ::std::sync::Arc<dyn ice_rpc::codegen::JsonInvoker>,
+            );
     }
 }
 

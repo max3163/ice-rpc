@@ -1318,6 +1318,43 @@ the Rust surface; it is not a JSON Schema validator. Both routes follow the same
 `Origin`/CORS policy as the call routes and answer `405` on any verb other than
 `GET`.
 
+The same surface is available in Rust, without an HTTP round-trip. Each
+`#[service]` submits its view into the link-time
+[`JSON_VIEWS`](ice-rpc/src/json.rs:1) registry, and
+[`ServiceLocator`](ice-rpc/src/locator.rs:1) reads it by `(service, method)`:
+
+```rust,ignore
+let locator = ice_rpc::ServiceLocator::global();
+
+// The exact declaration: argument names and Rust types, success/error types.
+let echo = locator
+    .json_method("DatabaseService", "get_user_age")
+    .expect("a linked method");
+
+// The consumer-side view a JSON transport dispatches to. It needs no provider
+// to be built; the first call waits for one like any consumer.
+let view = locator.json_view("DatabaseService").await.expect("a linked view");
+
+// One call, routed by name: the first value, `Nothing` or `Accepted`.
+let outcome = locator
+    .invoke_json("DatabaseService", "get_user_age", json!({ "name": "Alice" }))
+    .await;
+
+// A `(service, method)` pair the locator cannot route is handed to the fallback
+// method as one JSON string `{ "service", "method", "args" }`.
+locator
+    .set_json_fallback(Some(ice_rpc::json::JsonFallback::new(
+        FallbackServiceProxy::SERVICE_NAME,
+        "handle",
+    )))
+    .await;
+```
+
+This is what a generic gateway consumes: no `name → factory` list of its own,
+and a service that is not linked into the binary is simply `None`. A fallback
+that is configured but not linked is reported as `E_TRANSPORT`, never confused
+with an unknown method.
+
 A runnable case: the Phoenix Channels example also mounts the REST gateway, so
 it serves the introspection routes on port `8080`.
 

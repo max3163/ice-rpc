@@ -934,6 +934,15 @@ impl ice_rpc::codegen::JsonInvoker for DatabaseApiProxy {
     }
 }
 #[allow(missing_docs)]
+#[allow(dead_code)]
+#[ice_rpc::codegen::linkme::distributed_slice(ice_rpc::codegen::JSON_VIEWS)]
+#[linkme(crate = ice_rpc::codegen::linkme)]
+static __ICE_RPC_JSON_VIEW_DATABASEAPIPROXY: ice_rpc::codegen::JsonViewRegistration = ice_rpc::codegen::JsonViewRegistration::new(
+    <DatabaseApiProxy as ice_rpc::codegen::ServiceNamed>::SERVICE_NAME,
+    DatabaseApiProxy::JSON_METHODS,
+    || DatabaseApiProxy::consume() as ::std::sync::Arc<dyn ice_rpc::codegen::JsonInvoker>,
+);
+#[allow(missing_docs)]
 impl ::std::fmt::Display for DatabaseApiRequest {
     fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
         match self {

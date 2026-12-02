@@ -11,7 +11,13 @@ use std::sync::Arc;
 use async_lock::RwLock;
 
 use crate::global::Global;
+#[cfg(feature = "json")]
+use crate::json::{
+    JsonCallError, JsonEventSink, JsonFallback, JsonInvoker, JsonMethodInfo, JsonResult,
+};
 use crate::service_traits::{ServiceConsumer, ServiceInit, ServiceLifecycle, ServiceNamed};
+#[cfg(feature = "json")]
+use serde_json::Value;
 
 /// Groups the facets of a registered service.
 #[derive(Clone)]
@@ -30,6 +36,15 @@ pub struct ServiceLocator {
     /// Cache of Consumer proxies instantiated lazily via
     /// [`get`](Self::get).
     lazy_cache: RwLock<HashMap<&'static str, Arc<dyn Any + Send + Sync>>>,
+    /// Cache of the JSON views resolved by name via [`Self::json_view`].
+    ///
+    /// Kept apart from `lazy_cache` because the value is an erased
+    /// [`JsonInvoker`], not the concrete proxy a typed `get::<T>()` returns.
+    #[cfg(feature = "json")]
+    json_cache: RwLock<HashMap<&'static str, Arc<dyn JsonInvoker>>>,
+    /// The service and method that answer a JSON call the locator cannot route.
+    #[cfg(feature = "json")]
+    json_fallback: RwLock<Option<JsonFallback>>,
     /// Blocking IPC thread handles joined at shutdown.
     shutdown_registry: crate::shutdown::ShutdownRegistry,
 }
@@ -41,6 +56,10 @@ impl ServiceLocator {
         INSTANCE.get_or_init(|| Self {
             entries: RwLock::new(HashMap::new()),
             lazy_cache: RwLock::new(HashMap::new()),
+            #[cfg(feature = "json")]
+            json_cache: RwLock::new(HashMap::new()),
+            #[cfg(feature = "json")]
+            json_fallback: RwLock::new(None),
             shutdown_registry: crate::shutdown::ShutdownRegistry::new(),
         })
     }
@@ -56,6 +75,10 @@ impl ServiceLocator {
         Self {
             entries: RwLock::new(HashMap::new()),
             lazy_cache: RwLock::new(HashMap::new()),
+            #[cfg(feature = "json")]
+            json_cache: RwLock::new(HashMap::new()),
+            #[cfg(feature = "json")]
+            json_fallback: RwLock::new(None),
             shutdown_registry: crate::shutdown::ShutdownRegistry::new(),
         }
     }
@@ -174,6 +197,175 @@ impl ServiceLocator {
             .or_insert_with(|| proxy.clone() as Arc<dyn Any + Send + Sync>);
 
         Some(proxy)
+    }
+
+    /// Returns the JSON view of `service_name`, resolving it by **name**.
+    ///
+    /// The view is the same one a JSON transport dispatches to: the generated
+    /// `consume()` proxy, so it answers without a provider and the first call
+    /// waits for one like any consumer. The name is matched against the views
+    /// linked into this binary ([`JSON_VIEWS`](crate::json::JSON_VIEWS)), which
+    /// `#[service]` fills; a service that is not linked here is `None`.
+    ///
+    /// The view is cached per name, so two consumers asking for the same service
+    /// share one proxy, exactly as [`get`](Self::get) shares its consumer cache.
+    #[cfg(feature = "json")]
+    pub async fn json_view(&self, service_name: &str) -> Option<Arc<dyn JsonInvoker>> {
+        if let Some(view) = self.json_cache.read().await.get(service_name) {
+            return Some(view.clone());
+        }
+
+        let registration = crate::json::linked_json_view(service_name)?;
+        let view = (registration.factory)();
+        self.json_cache
+            .write()
+            .await
+            .entry(registration.service_name)
+            .or_insert_with(|| view.clone());
+        Some(view)
+    }
+
+    /// Synchronous twin of [`Self::json_view`].
+    ///
+    /// Blocks on the locator's lock, so call it from a synchronous entry point
+    /// rather than from inside an async task.
+    #[cfg(feature = "json")]
+    pub fn json_view_blocking(&self, service_name: &str) -> Option<Arc<dyn JsonInvoker>> {
+        if let Some(view) = self.json_cache.read_blocking().get(service_name) {
+            return Some(view.clone());
+        }
+
+        let registration = crate::json::linked_json_view(service_name)?;
+        let view = (registration.factory)();
+        self.json_cache
+            .write_blocking()
+            .entry(registration.service_name)
+            .or_insert_with(|| view.clone());
+        Some(view)
+    }
+
+    /// Returns the declared surface of `service_name`, without building a view.
+    ///
+    /// This is the `name → type` mapping a generic JSON consumer needs: each
+    /// entry names a method, its arguments and their Rust types, and its success
+    /// and error payload types. `None` when the service is not linked here.
+    #[cfg(feature = "json")]
+    #[must_use]
+    pub fn json_methods(&self, service_name: &str) -> Option<&'static [JsonMethodInfo]> {
+        crate::json::linked_json_view(service_name).map(|registration| registration.methods)
+    }
+
+    /// Returns one declared method of `service_name`.
+    ///
+    /// This is the `(service, method) → type` lookup: the descriptor carries the
+    /// argument names and Rust types and the success/error payload types. `None`
+    /// when the service is not linked here or the method is not declared.
+    #[cfg(feature = "json")]
+    #[must_use]
+    pub fn json_method(&self, service_name: &str, method: &str) -> Option<&'static JsonMethodInfo> {
+        crate::json::linked_json_method(service_name, method)
+    }
+
+    /// Configures the service and method that answer a JSON call the locator
+    /// cannot route.
+    ///
+    /// `None` disables the catch-all. The configuration is read only when a
+    /// service or a method is unknown; a normal call never consults it.
+    #[cfg(feature = "json")]
+    pub async fn set_json_fallback(&self, fallback: Option<JsonFallback>) {
+        *self.json_fallback.write().await = fallback;
+    }
+
+    /// Returns the configured JSON fallback, if any.
+    #[cfg(feature = "json")]
+    pub async fn json_fallback(&self) -> Option<JsonFallback> {
+        *self.json_fallback.read().await
+    }
+
+    /// Invokes one JSON method by name, falling back when it cannot be routed.
+    ///
+    /// The regular path builds the linked view and calls
+    /// [`first_json`](crate::json::first_json), so the first value — or the
+    /// completion, the accepted notification, or the failure — is returned.
+    ///
+    /// When the service or the method is not linked, a configured
+    /// [`JsonFallback`] receives one `String`: the envelope
+    /// `{"service": …, "method": …, "args": …}`. Without a fallback the call is
+    /// reported as `None`, exactly as `first_json` reports an unknown method.
+    /// A fallback that is configured but not linked is a transport failure, not
+    /// an unknown method.
+    #[cfg(feature = "json")]
+    pub async fn invoke_json(
+        &self,
+        service_name: &str,
+        method: &str,
+        args: Value,
+    ) -> Option<JsonResult> {
+        if crate::json::linked_json_method(service_name, method).is_some() {
+            let view = self.json_view(service_name).await?;
+            return crate::json::first_json(view.as_ref(), method, args).await;
+        }
+
+        let fallback = self.json_fallback().await?;
+        let Some(view) = self.json_view(fallback.service()).await else {
+            return Some(Err(JsonCallError::Transport(format!(
+                "the JSON fallback service '{}' is not linked",
+                fallback.service()
+            ))));
+        };
+        if crate::json::linked_json_method(fallback.service(), fallback.method()).is_none() {
+            return Some(Err(JsonCallError::Transport(format!(
+                "the JSON fallback service '{}' does not expose method '{}'",
+                fallback.service(),
+                fallback.method()
+            ))));
+        }
+        let envelope = JsonFallback::envelope(service_name, method, args);
+        crate::json::first_json(view.as_ref(), fallback.method(), Value::String(envelope)).await
+    }
+
+    /// Streams one JSON call by name, with the same fallback policy as
+    /// [`Self::invoke_json`].
+    ///
+    /// `None` when the service and the method are unknown and no fallback is
+    /// configured; otherwise every event is written into `sink`, including the
+    /// terminal one.
+    #[cfg(feature = "json")]
+    pub async fn invoke_json_stream(
+        &self,
+        service_name: &str,
+        method: &str,
+        args: Value,
+        sink: JsonEventSink,
+    ) -> Option<()> {
+        if crate::json::linked_json_method(service_name, method).is_some() {
+            let view = self.json_view(service_name).await?;
+            return view.invoke_json_stream(method, args, sink).await;
+        }
+
+        let fallback = self.json_fallback().await?;
+        let Some(view) = self.json_view(fallback.service()).await else {
+            let _ = sink
+                .fail(JsonCallError::Transport(format!(
+                    "the JSON fallback service '{}' is not linked",
+                    fallback.service()
+                )))
+                .await;
+            return Some(());
+        };
+        if crate::json::linked_json_method(fallback.service(), fallback.method()).is_none() {
+            let _ = sink
+                .fail(JsonCallError::Transport(format!(
+                    "the JSON fallback service '{}' does not expose method '{}'",
+                    fallback.service(),
+                    fallback.method()
+                )))
+                .await;
+            return Some(());
+        }
+        let envelope = JsonFallback::envelope(service_name, method, args);
+        view.invoke_json_stream(fallback.method(), Value::String(envelope), sink)
+            .await
     }
 
     /// Registers a Provider service, storing its instance and lifecycle.

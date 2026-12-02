@@ -32,10 +32,10 @@ pub use crate::service_traits::{ServiceConsumer, ServiceLifecycle, ServiceNamed}
 // side, registered once with `set_json_dispatcher`. Gated by `json`.
 #[cfg(feature = "json")]
 pub use crate::json::{
-    JSON_CALL_TIMEOUT, JsonArgInfo, JsonCallError, JsonCallEvent, JsonCallStream, JsonDispatcher,
-    JsonEventSink, JsonInvoker, JsonInvokerFactory, JsonMethodInfo, JsonOutcome, JsonResult,
-    JsonStreamEvent, JsonStreamResult, dispatch_json, first_json, json_dispatcher, json_reply,
-    set_json_dispatcher, stream_json, stream_reply,
+    JSON_CALL_TIMEOUT, JSON_VIEWS, JsonArgInfo, JsonCallError, JsonCallEvent, JsonCallStream,
+    JsonDispatcher, JsonEventSink, JsonInvoker, JsonInvokerFactory, JsonMethodInfo, JsonOutcome,
+    JsonResult, JsonStreamEvent, JsonStreamResult, JsonViewRegistration, dispatch_json, first_json,
+    json_dispatcher, json_reply, linked_json_view, set_json_dispatcher, stream_json, stream_reply,
 };
 // Host answer to wire sample: the whole envelope dispatch, one line per method.
 #[cfg(feature = "json")]
@@ -103,9 +103,10 @@ pub use futures_lite;
 #[cfg(feature = "json")]
 pub use serde;
 // The link-time registration surface: the expansion names `linkme` itself, so the
-// whole crate is re-exported.
+// whole crate is re-exported. `json` submits the JSON views, `monitoring` the
+// decoders, and both share the same machinery.
 pub use iceoryx2;
-#[cfg(feature = "monitoring")]
+#[cfg(any(feature = "json", feature = "monitoring"))]
 pub use linkme;
 pub use log;
 pub use rkyv;

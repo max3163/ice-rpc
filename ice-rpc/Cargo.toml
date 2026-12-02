@@ -97,9 +97,11 @@ tracing = ["dep:tracing"]
 # Separating "client" and "host" would move that decision back onto every crate
 # that declares a service, which is exactly what a service cannot know.
 #
-# It also enables the `base64` dependency: a `Vec<u8>` argument travels as base64
-# in both directions.
-json = ["ice-rpc-macros/json", "dep:base64"]
+# It also enables the `base64` and `linkme` dependencies: a `Vec<u8>` argument
+# travels as base64 in both directions, and each `#[service]` submits its JSON
+# view into the link-time registry `ice_rpc::json::JSON_VIEWS`, which lets
+# `ServiceLocator` resolve a view by service name without a per-gateway list.
+json = ["ice-rpc-macros/json", "dep:base64", "dep:linkme"]
 # The HTTP gateway, one feature per runtime adapter. There is deliberately no
 # standalone `http` feature: a gateway without an adapter cannot compile, so each
 # name carries both the gateway and its adapter instead of diagnosing the missing

@@ -767,6 +767,7 @@ where
     T: crate::service_traits::ServiceLifecycle
         + crate::service_traits::ServiceNamed
         + crate::service_traits::ServiceInit
+        + crate::service_traits::ServiceConsumer
         + std::any::Any
         + Send
         + Sync
@@ -774,6 +775,10 @@ where
 {
     async fn register_into(&self, locator: &'static ServiceLocator) {
         locator.register(self.clone()).await;
+        // A native provider answers its JSON view in-process; a `ProviderJson`
+        // host and a consumer have no local view, and are ignored by the cache.
+        #[cfg(feature = "json")]
+        locator.cache_json_view(self.clone()).await;
     }
 }
 

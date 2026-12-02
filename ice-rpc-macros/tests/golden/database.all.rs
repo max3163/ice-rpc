@@ -576,6 +576,20 @@ impl ice_rpc::codegen::ServiceConsumer for DatabaseApiProxy {
     fn consume_proxy() -> std::sync::Arc<Self> {
         DatabaseApiProxy::consume()
     }
+    fn local_json_view(
+        self: std::sync::Arc<Self>,
+    ) -> std::option::Option<std::sync::Arc<dyn ice_rpc::codegen::JsonInvoker>> {
+        let is_local = ::core::matches!(
+            & * self.mode.read_blocking(), DatabaseApiMode::Provider { .. }
+        );
+        if is_local {
+            std::option::Option::Some(
+                self as std::sync::Arc<dyn ice_rpc::codegen::JsonInvoker>,
+            )
+        } else {
+            std::option::Option::None
+        }
+    }
 }
 #[allow(missing_docs)]
 #[ice_rpc::codegen::async_trait::async_trait]

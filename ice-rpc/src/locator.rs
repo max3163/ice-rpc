@@ -201,8 +201,10 @@ impl ServiceLocator {
 
     /// Returns the JSON view of `service_name`, resolving it by **name**.
     ///
-    /// The view is the same one a JSON transport dispatches to: the generated
-    /// `consume()` proxy, so it answers without a provider and the first call
+    /// A provider registered in this process is returned first — its view
+    /// answers in-process, through `local_call_scoped`, with no bus round-trip.
+    /// Otherwise the linked factory builds the generated `consume()` proxy, so
+    /// the service is reachable without a local provider and the first call then
     /// waits for one like any consumer. The name is matched against the views
     /// linked into this binary ([`JSON_VIEWS`](crate::json::JSON_VIEWS)), which
     /// `#[service]` fills; a service that is not linked here is `None`.
@@ -242,6 +244,23 @@ impl ServiceLocator {
             .entry(registration.service_name)
             .or_insert_with(|| view.clone());
         Some(view)
+    }
+
+    /// Caches the JSON view of a provider registered in this process.
+    ///
+    /// Called by `run_provider!` once a provider is registered: a native
+    /// `Provider` proxy answers in-process, so [`Self::json_view`] returns it
+    /// instead of building a consumer that crosses the bus. Consumers and
+    /// `ProviderJson` hosts are ignored — they have no local view.
+    ///
+    /// The cache entry is **replaced**, not kept, so a provider registered after
+    /// a consumer was resolved takes precedence for every later call.
+    #[cfg(feature = "json")]
+    pub async fn cache_json_view<T: ServiceConsumer>(&self, service: Arc<T>) {
+        let Some(view) = service.local_json_view() else {
+            return;
+        };
+        self.json_cache.write().await.insert(T::SERVICE_NAME, view);
     }
 
     /// Returns the declared surface of `service_name`, without building a view.

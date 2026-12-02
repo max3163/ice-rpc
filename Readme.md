@@ -1331,8 +1331,8 @@ let echo = locator
     .json_method("DatabaseService", "get_user_age")
     .expect("a linked method");
 
-// The consumer-side view a JSON transport dispatches to. It needs no provider
-// to be built; the first call waits for one like any consumer.
+// A provider registered in this process answers in-process; without one, the
+// linked view is a consumer and its first call waits for a provider.
 let view = locator.json_view("DatabaseService").await.expect("a linked view");
 
 // One call, routed by name: the first value, `Nothing` or `Accepted`.
@@ -1351,9 +1351,12 @@ locator
 ```
 
 This is what a generic gateway consumes: no `name → factory` list of its own,
-and a service that is not linked into the binary is simply `None`. A fallback
-that is configured but not linked is reported as `E_TRANSPORT`, never confused
-with an unknown method.
+and a service that is not linked into the binary is simply `None`. A provider
+registered by `run_provider!` is cached as a **local** view, so `invoke_json`
+calls it through `local_call_scoped` with no bus round-trip; a `ProviderJson`
+host stays on IPC because its implementation lives in the JavaScript runtime.
+A fallback that is configured but not linked is reported as `E_TRANSPORT`,
+never confused with an unknown method.
 
 A runnable case: the Phoenix Channels example also mounts the REST gateway, so
 it serves the introspection routes on port `8080`.

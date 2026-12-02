@@ -16,6 +16,18 @@ use std::sync::Arc;
 pub trait ServiceConsumer: ServiceNamed + Send + Sync + 'static {
     /// Builds and returns a Consumer-mode proxy, ready to use.
     fn consume_proxy() -> Arc<Self>;
+
+    /// Returns this proxy as a JSON view when it answers **in-process**.
+    ///
+    /// Only a native `Provider` proxy can answer locally: its JSON view calls the
+    /// implementation directly. A `Consumer` proxy goes through the bus, and a
+    /// `ProviderJson` host (the Node.js bridge) refuses direct calls, so both
+    /// return `None`. `#[service]` overrides this for every proxy it generates;
+    /// the default keeps a hand-written `ServiceConsumer` compiling.
+    #[cfg(feature = "json")]
+    fn local_json_view(self: Arc<Self>) -> Option<Arc<dyn crate::json::JsonInvoker>> {
+        None
+    }
 }
 
 // The JSON view of a service lives in [`crate::json`], in both directions.

@@ -91,6 +91,30 @@ pub fn gen_proxy(input: &ProxyGenInput<'_>) -> TokenStream {
         quote! {}
     };
 
+    // A native `Provider` answers in-process; `Consumer` crosses the bus and
+    // `ProviderJson` refuses direct calls, so only `Provider` exposes this view.
+    let service_consumer_local_json = if *json_provider {
+        quote! {
+            fn local_json_view(
+                self: std::sync::Arc<Self>,
+            ) -> std::option::Option<std::sync::Arc<dyn ice_rpc::codegen::JsonInvoker>> {
+                let is_local = ::core::matches!(
+                    &*self.mode.read_blocking(),
+                    #mode_name::Provider { .. }
+                );
+                if is_local {
+                    std::option::Option::Some(
+                        self as std::sync::Arc<dyn ice_rpc::codegen::JsonInvoker>,
+                    )
+                } else {
+                    std::option::Option::None
+                }
+            }
+        }
+    } else {
+        quote! {}
+    };
+
     let provide_json = if *json_provider {
         quote! {
             /// Builds the proxy of the `ProviderJson` mode: the Node.js host
@@ -252,6 +276,8 @@ pub fn gen_proxy(input: &ProxyGenInput<'_>) -> TokenStream {
             fn consume_proxy() -> std::sync::Arc<Self> {
                 #proxy_name::consume()
             }
+
+            #service_consumer_local_json
         }
     }
 }

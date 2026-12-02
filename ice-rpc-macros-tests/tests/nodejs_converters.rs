@@ -16,7 +16,8 @@
 #![allow(clippy::unwrap_used)] // tests/examples/benches may panic
 
 use ice_rpc::codegen::{
-    EventKind, JsonCallError, JsonInvoker, WireEvent, decode_aligned, first_json, serde_json,
+    EventKind, JsonCallError, JsonInvoker, ServiceConsumer, WireEvent, decode_aligned, first_json,
+    serde_json,
 };
 use ice_rpc::{Observable, ServiceInit};
 use ice_rpc_macros::service;
@@ -30,6 +31,27 @@ pub trait ConverterApi: Send + Sync + 'static {
     async fn echo_text(&self, text: String) -> Observable<String, String>;
     async fn upload(&self, blob: Vec<u8>) -> Observable<(), String>;
     async fn notify(&self, text: String);
+}
+
+/// A second service, used to prove the locator answers a **local** provider
+/// in-process instead of building a consumer that crosses the bus.
+#[service("LocalJsonDemo")]
+#[async_trait::async_trait]
+pub trait LocalJsonApi: Send + Sync + 'static {
+    async fn ping(&self, value: i32) -> Observable<i32, String>;
+}
+
+/// The implementation behind [`LocalJsonApiProxy::provide`].
+struct LocalPing {
+    calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl LocalJsonApi for LocalPing {
+    async fn ping(&self, value: i32) -> Observable<i32, String> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Observable::from_events([ice_rpc::Event::Next(value + 1), ice_rpc::Event::Complete])
+    }
 }
 
 /// A request built as the client would build it, then read back as JSON.
@@ -390,4 +412,59 @@ fn the_locator_resolves_one_method_and_routes_unknown_calls_to_the_fallback() {
     }
 
     ice_rpc::rt::test_block_on(locator.set_json_fallback(None));
+}
+
+/// A provider registered in this process is returned by `json_view`, so its
+/// JSON calls run in-process through `local_call_scoped` — no bus round-trip.
+#[test]
+fn a_local_provider_answers_json_calls_in_process() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+
+    let locator = ice_rpc::ServiceLocator::global();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let provider = LocalJsonApiProxy::provide(LocalPing {
+        calls: Arc::clone(&calls),
+    });
+
+    // `local_json_view` is `Some` only for a native Provider; a ProviderJson
+    // host refuses direct calls and must stay on the IPC path.
+    assert!(
+        Arc::clone(&provider).local_json_view().is_some(),
+        "a native provider must expose its local view"
+    );
+    assert!(
+        ConverterApiProxy::provide_json()
+            .local_json_view()
+            .is_none(),
+        "a ProviderJson host must not be served in-process"
+    );
+
+    ice_rpc::rt::test_block_on(locator.register(provider.clone()));
+    ice_rpc::rt::test_block_on(locator.cache_json_view(provider.clone()));
+
+    let view = ice_rpc::rt::test_block_on(locator.json_view("LocalJsonDemo"))
+        .expect("the registered provider must be cached");
+    assert_eq!(
+        Arc::as_ptr(&provider).cast::<()>(),
+        Arc::as_ptr(&view).cast::<()>(),
+        "json_view must return the registered provider, not a consumer"
+    );
+
+    let outcome = ice_rpc::rt::test_block_on(locator.invoke_json(
+        "LocalJsonDemo",
+        "ping",
+        serde_json::json!(41),
+    ))
+    .expect("the method must route")
+    .expect("a local call must succeed");
+    assert_eq!(
+        outcome,
+        ice_rpc::json::JsonOutcome::Value(serde_json::json!(42))
+    );
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the implementation must have been called directly"
+    );
 }

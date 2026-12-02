@@ -348,3 +348,9 @@ required-features = ["tokio"]
 [[example]]
 name = "channels-gateway-app"
 required-features = ["tokio", "channels-tokio"]
+
+# Fallback service demo: the page at http://127.0.0.1:8080/ sends arbitrary
+# pushes; the catch-all service prints the raw envelope it receives.
+[[example]]
+name = "channels-fallback-app"
+required-features = ["tokio", "channels-tokio"]

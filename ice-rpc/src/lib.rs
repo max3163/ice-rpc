@@ -658,17 +658,18 @@ pub async fn start_http_server(
 
 /// The Phoenix Channels gateway, mounted on the same trillium server as REST.
 ///
-/// See [`ChannelsGatewayConfig`] for the endpoint, per-service topics, limits
-/// and the join authorizer. The client is the standard `phoenix` JavaScript
-/// package, using its WebSocket transport.
+/// See [`ChannelsGatewayConfig`] for the endpoint, per-service topics, limits,
+/// the join authorizer and the optional [`ChannelsFallback`] catch-all service.
+/// The client is the standard `phoenix` JavaScript package, using its WebSocket
+/// transport.
 #[cfg(any(
     feature = "channels-threads",
     feature = "channels-smol",
     feature = "channels-tokio"
 ))]
 pub use channels_gateway::{
-    ChannelsAuthorizer, ChannelsGatewayConfig, JoinContext, channels_handler, gateway_handler,
-    start_channels_server, start_channels_server_with_config,
+    ChannelsAuthorizer, ChannelsFallback, ChannelsGatewayConfig, JoinContext, channels_handler,
+    gateway_handler, start_channels_server, start_channels_server_with_config,
 };
 
 /// Starts the HTTP REST gateway exposing the listed services.
@@ -714,6 +715,10 @@ macro_rules! start_http_gateway {
 /// HTTP gateway and the Phoenix Channels handler on one listener. The browser
 /// connects with the standard `phoenix` JavaScript package; the long-poll
 /// fallback is not supported, so the client must use its WebSocket transport.
+///
+/// The macro uses the default configuration. A deployment that needs a join
+/// authorizer, a widened origin policy or a catch-all [`ChannelsFallback`]
+/// calls [`start_channels_server_with_config`] directly.
 ///
 /// # Example
 /// ```rust,ignore

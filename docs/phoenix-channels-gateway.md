@@ -119,6 +119,57 @@ A one-way method reports `accepted` and completes. A `call` on a multi-value
 method cancels the remainder after the first value, exactly like the HTTP
 gateway; `stream` is the transport for such methods.
 
+### Fallback service
+
+`ChannelsGatewayConfig::fallback` optionally names a service and method that
+answer the pushes the gateway cannot route. With it configured:
+
+- the join of any topic other than the reserved `phoenix` one is accepted;
+- a `call` or `stream` whose service is unknown is delegated to the fallback;
+- a `call` or `stream` on a known service whose method is unknown is delegated
+  to the fallback too;
+- an unknown event name or a payload without `method` is still `E_INVALID_ARGS`,
+  because it names neither a service nor a method.
+
+The fallback method takes a single `String`, the serialized envelope
+`{"topic": …, "event": …, "ref": …, "payload": …}`, and answers through the
+regular JSON contract: `call` becomes one `phx_reply`, `stream` an ack followed
+by events. A fallback service absent from the `name → factory` mapping, or a
+missing fallback method, is reported as `E_FALLBACK_UNAVAILABLE` and logged at
+startup.
+
+The catch-all makes the topic set client-controlled, so two limits were added:
+`max_channels_per_connection` (default 32) bounds the topics a connection may
+hold, and `max_topic_len` (default 255) bounds the accepted topic length. Over
+the first, the join is refused with `E_LIMIT`; over the second, with
+`E_INVALID_TOPIC`. `JoinContext::is_known_service` lets an authorizer tell a
+declared service from a catch-all topic.
+
+A minimal declaration, as in
+[`examples/channels-fallback-app.rs`](../ice-rpc/examples/channels-fallback-app.rs:1):
+
+```rust
+#[service("FallbackService")]
+pub trait FallbackService {
+    async fn handle(&self, message: String) -> Observable<String, FallbackError>;
+}
+
+let config = ChannelsGatewayConfig::new().with_fallback(ChannelsFallback::new(
+    FallbackServiceProxy::SERVICE_NAME,
+    "handle",
+));
+```
+
+The service name comes from the generated proxy constant, so a rename cannot
+desynchronize the gateway from the declaration. The method name remains a string
+because the gateway only sees `name → factory` entries, not the proxy type.
+
+The service must be listed in the `name → factory` mapping passed to
+`gateway_handler` or `start_channels_server_with_config`. The example serves a
+self-contained page at `http://127.0.0.1:8080/`: it joins an unknown topic,
+sends `call` or `stream` pushes, and the terminal prints the raw envelope the
+fallback received.
+
 ### Authorization
 
 `ChannelsAuthorizer::authorize_join` receives a `JoinContext` with the handshake
@@ -163,6 +214,9 @@ no authorizer is configured.
   only inside its topic. Two services may therefore use the same `ref`
   concurrently on one socket, and one service cannot exhaust the in-flight
   budget of another.
+- With a fallback configured, the topic set becomes client-controlled:
+  `max_channels_per_connection` bounds the topics a connection holds and
+  `max_topic_len` the length of an accepted topic.
 
 ## Testing
 
@@ -174,8 +228,10 @@ no authorizer is configured.
   runs the real `start_channels_server_with_config` entry point and speaks the
   Phoenix V2 array format directly: per-service joins, a second service on the
   same socket, unary call, business error, streaming, cancellation, heartbeat,
-  a call on a topic that was not joined, an unknown service refused at join, and
-  the reserved `phoenix` topic. A raw client is used instead of the npm package
+  a call on a topic that was not joined, an unknown service refused at join, the
+  reserved `phoenix` topic, and the fallback routing of an unknown topic, an
+  unknown service, an unknown method, a missing fallback target and a cancelled
+  fallback stream. A raw client is used instead of the npm package
   so the test is deterministic and needs no JavaScript toolchain; the frames are
   exactly those the `phoenix` client emits.
 - [`ice-rpc/tests/channels_gateway_origin.rs`](../ice-rpc/tests/channels_gateway_origin.rs:1)

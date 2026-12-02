@@ -31,6 +31,21 @@
 //! events carrying the push's `ref`. The Phoenix `ref` is the correlation id;
 //! the client does not invent one.
 //!
+//! # Fallback service
+//!
+//! [`ChannelsGatewayConfig::fallback`] turns the topic check into a catch-all.
+//! With a fallback configured, an unknown topic can be joined, and a `call` or
+//! `stream` whose service or method the gateway cannot route is delegated to
+//! the configured service method. That method takes a single `String`: the raw
+//! envelope `{"topic": …, "event": …, "ref": …, "payload": …}` serialized by the
+//! gateway. Its answer follows the regular JSON contract, so a `call` produces a
+//! `phx_reply` and a `stream` an ack followed by events.
+//!
+//! An unknown event name or a payload without `method` is still rejected with
+//! `E_INVALID_ARGS`: those frames name neither a service nor a method to route.
+//! `max_channels_per_connection` and `max_topic_len` bound the topics a client
+//! may join now that the topic set is client-controlled.
+//!
 //! # Transport
 //!
 //! The Phoenix JavaScript client appends `/websocket` to the socket endpoint and
@@ -78,14 +93,14 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 use trillium::{Conn, Handler, Headers, Info, Upgrade};
-use trillium_channels::{ChannelConn, ChannelEvent, ChannelHandler, channel};
+use trillium_channels::{ChannelClient, ChannelConn, ChannelEvent, ChannelHandler, channel};
 
 use crate::CancellationToken;
 use crate::gateway_registry::JsonInvokerRegistry;
 use crate::http_gateway::HttpGatewayConfig;
 use crate::json::{
-    JsonCallError, JsonEventSink, JsonInvokerFactory, JsonOutcome, JsonStreamEvent, first_json,
-    json_reply,
+    JsonCallError, JsonEventSink, JsonInvoker, JsonInvokerFactory, JsonResult, JsonStreamEvent,
+    first_json, json_reply,
 };
 
 /// Configuration of the Phoenix Channels gateway.
@@ -140,6 +155,71 @@ pub struct ChannelsGatewayConfig {
     /// allowlist. Authentication in front of the gateway is then the
     /// deployment's responsibility.
     pub authorizer: Option<Arc<dyn ChannelsAuthorizer>>,
+    /// Optional catch-all service for pushes no service or method matches.
+    ///
+    /// With a fallback configured, the gateway accepts the join of any topic
+    /// (except the reserved `phoenix` one) and routes a `call` or `stream`
+    /// whose service or method is unknown to the fallback method. The fallback
+    /// receives the raw envelope as a single string argument; see
+    /// [`ChannelsFallback`].
+    pub fallback: Option<ChannelsFallback>,
+    /// Maximum number of topics one connection may join. Defaults to 32.
+    ///
+    /// A catch-all fallback makes the topic cardinality client-controlled, so
+    /// this bound limits the per-connection memory a client can claim. A
+    /// re-join of a topic the connection already holds does not consume a slot.
+    pub max_channels_per_connection: usize,
+    /// Maximum accepted length, in bytes, of a joined topic. Defaults to 255.
+    ///
+    /// Phoenix service topics are static, short names; this bound keeps an
+    /// arbitrary catch-all topic from growing the per-connection table.
+    pub max_topic_len: usize,
+}
+
+/// Target of the catch-all routing of a gateway.
+///
+/// The service is an ordinary `name -> factory` entry of the mapping a gateway
+/// exposes, and the method must take a single `String`: the raw envelope
+/// `{"topic": …, "event": …, "ref": …, "payload": …}` serialized by the
+/// gateway. Its answer follows the regular JSON contract, so a `call` produces
+/// a `phx_reply` and a `stream` produces an ack followed by events.
+///
+/// ```rust,ignore
+/// let config = ChannelsGatewayConfig::new()
+///     .with_fallback(ChannelsFallback::new("UnmatchedService", "handle"));
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChannelsFallback {
+    /// Logical name of the service exposed by the gateway.
+    service: Cow<'static, str>,
+    /// Method of that service receiving the raw envelope.
+    method: Cow<'static, str>,
+}
+
+impl ChannelsFallback {
+    /// Builds a fallback target.
+    #[must_use]
+    pub fn new(
+        service: impl Into<Cow<'static, str>>,
+        method: impl Into<Cow<'static, str>>,
+    ) -> Self {
+        Self {
+            service: service.into(),
+            method: method.into(),
+        }
+    }
+
+    /// Returns the logical name of the fallback service.
+    #[must_use]
+    pub fn service(&self) -> &str {
+        &self.service
+    }
+
+    /// Returns the method receiving the raw envelope.
+    #[must_use]
+    pub fn method(&self) -> &str {
+        &self.method
+    }
 }
 
 impl ChannelsGatewayConfig {
@@ -154,6 +234,9 @@ impl ChannelsGatewayConfig {
             max_calls_per_channel: 32,
             stream_buffer: 16,
             authorizer: None,
+            fallback: None,
+            max_channels_per_connection: 32,
+            max_topic_len: 255,
         }
     }
 
@@ -171,6 +254,18 @@ impl ChannelsGatewayConfig {
     #[must_use]
     pub fn bind_address(&self) -> IpAddr {
         self.bind
+    }
+
+    /// Routes the pushes no service or method matches to `fallback`.
+    ///
+    /// The fallback service must be present in the factory mapping the gateway
+    /// exposes, and its method must take a single `String`; the gateway checks
+    /// the former at startup and reports a misconfigured target with
+    /// `E_FALLBACK_UNAVAILABLE` at call time.
+    #[must_use]
+    pub fn with_fallback(mut self, fallback: ChannelsFallback) -> Self {
+        self.fallback = Some(fallback);
+        self
     }
 
     /// Returns the WebSocket route the Phoenix client actually requests.
@@ -200,6 +295,7 @@ pub struct JoinContext<'a> {
     params: &'a Value,
     peer_addr: Option<IpAddr>,
     service: &'a str,
+    known_service: bool,
 }
 
 impl<'a> JoinContext<'a> {
@@ -226,6 +322,15 @@ impl<'a> JoinContext<'a> {
     pub fn service(&self) -> &'a str {
         self.service
     }
+
+    /// Returns whether the joined topic names a service the gateway exposes.
+    ///
+    /// With a fallback configured, any topic can be joined, so an authorizer
+    /// can use this to tell a declared service from a catch-all topic.
+    #[must_use]
+    pub fn is_known_service(&self) -> bool {
+        self.known_service
+    }
 }
 
 /// Builds the Phoenix Channels handler for custom trillium composition.
@@ -237,7 +342,29 @@ pub fn channels_handler(
     config: ChannelsGatewayConfig,
     factories: HashMap<&'static str, JsonInvokerFactory>,
 ) -> impl trillium::Handler {
+    validate_fallback(&config, &factories);
     phoenix_channel(config, JsonInvokerRegistry::new(factories))
+}
+
+/// Reports a fallback target whose service the gateway does not expose.
+///
+/// The gateway still starts: the misconfiguration surfaces per push as
+/// `E_FALLBACK_UNAVAILABLE`, which a client sees, instead of a silently
+/// unreachable catch-all.
+fn validate_fallback(
+    config: &ChannelsGatewayConfig,
+    factories: &HashMap<&'static str, JsonInvokerFactory>,
+) {
+    let Some(fallback) = config.fallback.as_ref() else {
+        return;
+    };
+    if !factories.contains_key(fallback.service()) {
+        log::error!(
+            "Phoenix Channels: fallback service '{}' is not exposed by the gateway; \
+             unmatched pushes will answer {E_FALLBACK_UNAVAILABLE}",
+            fallback.service()
+        );
+    }
 }
 
 /// Builds the `trillium-channels` handler with the configured origin policy.
@@ -309,6 +436,13 @@ pub async fn start_channels_server_with_config(
         config.path,
         topics.join(", ")
     );
+    if let Some(fallback) = config.fallback.as_ref() {
+        log::info!(
+            "   fallback: service '{}', method '{}' for unmatched calls and streams",
+            fallback.service(),
+            fallback.method()
+        );
+    }
     log::info!(
         "   client: new Socket(\"{}\", {{ transport: WebSocket }})",
         config.path
@@ -363,6 +497,7 @@ pub fn gateway_handler(
     channels_config: ChannelsGatewayConfig,
     factories: HashMap<&'static str, JsonInvokerFactory>,
 ) -> impl Handler {
+    validate_fallback(&channels_config, &factories);
     let registry = JsonInvokerRegistry::new(factories);
     let http = crate::http_gateway::http_handler(registry.clone(), http_config);
     let channels = phoenix_channel(channels_config.clone(), registry);
@@ -428,6 +563,16 @@ impl ChannelsHandler {
         Self { config, registry }
     }
 
+    /// Resolves the JSON view of the configured fallback service.
+    ///
+    /// `None` means no fallback is configured, or the service is absent from
+    /// the factory mapping; the caller reports the second case as
+    /// `E_FALLBACK_UNAVAILABLE`.
+    async fn fallback_invoker(&self) -> Option<Arc<dyn JsonInvoker>> {
+        let fallback = self.config.fallback.as_ref()?;
+        self.registry.get_or_create(fallback.service()).await
+    }
+
     async fn join(&self, conn: ChannelConn<'_>, event: ChannelEvent) {
         let topic = event.topic();
 
@@ -442,7 +587,14 @@ impl ChannelsHandler {
             return;
         }
 
-        if !self.registry.has_service(topic) {
+        if !valid_topic(topic, self.config.max_topic_len) {
+            let message = format!("topic must be 1..={} bytes", self.config.max_topic_len);
+            reject(&conn, &event, E_INVALID_TOPIC, &message).await;
+            return;
+        }
+
+        let known_service = self.registry.has_service(topic);
+        if !known_service && self.config.fallback.is_none() {
             let message = format!("unknown service '{topic}'");
             reject(&conn, &event, E_UNKNOWN_SERVICE, &message).await;
             return;
@@ -464,6 +616,7 @@ impl ChannelsHandler {
                     params: event.payload(),
                     peer_addr: conn.peer_ip(),
                     service: topic,
+                    known_service,
                 };
                 authorizer.authorize_join(&context)
             };
@@ -477,7 +630,14 @@ impl ChannelsHandler {
             log::error!("Phoenix Channels: connection has no call table");
             return;
         };
-        state.join(topic);
+        if state.join(topic).is_err() {
+            let message = format!(
+                "{} channels already joined on this connection",
+                self.config.max_channels_per_connection
+            );
+            reject(&conn, &event, E_LIMIT, &message).await;
+            return;
+        }
         conn.allow_join(&event, &json!({ "protocol": 1, "service": topic }))
             .await;
     }
@@ -516,11 +676,38 @@ impl ChannelsHandler {
             .await;
             return;
         }
-        let Some(invoker) = self.registry.get_or_create(&topic).await else {
-            let message = format!("unknown service '{topic}'");
-            reject(&conn, &event, E_UNKNOWN_SERVICE, &message).await;
-            return;
+        let service_invoker = self.registry.get_or_create(&topic).await;
+        let primary_is_fallback = service_invoker.is_none();
+        let (invoker, method) = match service_invoker {
+            Some(invoker) => (invoker, request.method),
+            None => {
+                let Some(fallback) = self.config.fallback.as_ref() else {
+                    let message = format!("unknown service '{topic}'");
+                    reject(&conn, &event, E_UNKNOWN_SERVICE, &message).await;
+                    return;
+                };
+                let Some(invoker) = self.fallback_invoker().await else {
+                    let message = fallback_unavailable_message(fallback);
+                    reject(&conn, &event, E_FALLBACK_UNAVAILABLE, &message).await;
+                    return;
+                };
+                (invoker, fallback.method().to_string())
+            }
         };
+        // The fallback also answers an unknown method, so resolve it once when
+        // configured; the registry caches the invoker.
+        let fallback = self.config.fallback.clone();
+        let fallback_invoker = if fallback.is_some() {
+            self.fallback_invoker().await
+        } else {
+            None
+        };
+        let fallback_error = self
+            .config
+            .fallback
+            .as_ref()
+            .map(fallback_unavailable_message);
+        let raw_envelope = fallback_envelope(&topic, "call", &reference, event.payload());
         let token = match state.admit(&topic, &reference) {
             Ok(token) => token,
             Err(AdmissionError::NotJoined) => {
@@ -545,37 +732,68 @@ impl ChannelsHandler {
             return;
         };
 
-        let method = request.method;
         let args = request.args;
         crate::rt::spawn(async move {
-            let cancel = token;
-            let call = first_json(invoker.as_ref(), &method, args);
-            let cancelled = async move {
-                cancel.cancelled().await;
-                None::<Result<JsonOutcome, JsonCallError>>
+            // The fallback method takes the raw envelope, not the service
+            // arguments the dispatch could not keep.
+            let primary_args = if primary_is_fallback {
+                json!(raw_envelope.clone())
+            } else {
+                args
             };
-            match futures_lite::future::or(call, cancelled).await {
-                Some(Ok(outcome)) => {
-                    // The success shape `{kind, data}` is the one the JSON
-                    // contract already publishes, so the gateway reuses it.
-                    client
-                        .reply_ok(&event, &json_reply(Some(Ok(outcome))))
-                        .await;
+            let outcome = race_cancel(
+                first_json(invoker.as_ref(), &method, primary_args),
+                token.clone(),
+            )
+            .await;
+            match outcome {
+                Some(result) => reply_unary(&client, &event, result).await,
+                None if token.is_cancelled() => {
+                    reject_call(&client, &event, E_CANCELLED, "the call was cancelled").await;
                 }
-                Some(Err(error)) => {
-                    let (kind, message) = map_call_error(&error);
-                    client
-                        .reject(&event, &json!({ "kind": kind, "message": message }))
-                        .await;
+                None if primary_is_fallback => {
+                    let message = fallback_error
+                        .as_deref()
+                        .unwrap_or("the fallback did not answer");
+                    reject_call(&client, &event, E_FALLBACK_UNAVAILABLE, message).await;
                 }
-                None => {
-                    client
-                        .reject(
+                None => match (fallback.as_ref(), fallback_invoker) {
+                    (Some(fallback), Some(fallback_invoker)) => {
+                        let call = first_json(
+                            fallback_invoker.as_ref(),
+                            fallback.method(),
+                            json!(raw_envelope),
+                        );
+                        match race_cancel(call, token.clone()).await {
+                            Some(result) => reply_unary(&client, &event, result).await,
+                            None if token.is_cancelled() => {
+                                reject_call(&client, &event, E_CANCELLED, "the call was cancelled")
+                                    .await;
+                            }
+                            None => {
+                                let message = fallback_error
+                                    .as_deref()
+                                    .unwrap_or("the fallback did not answer");
+                                reject_call(&client, &event, E_FALLBACK_UNAVAILABLE, message).await;
+                            }
+                        }
+                    }
+                    (Some(_), None) => {
+                        let message = fallback_error
+                            .as_deref()
+                            .unwrap_or("the fallback did not answer");
+                        reject_call(&client, &event, E_FALLBACK_UNAVAILABLE, message).await;
+                    }
+                    (None, _) => {
+                        reject_call(
+                            &client,
                             &event,
-                            &json!({ "kind": E_CANCELLED, "message": "the call was cancelled" }),
+                            E_UNKNOWN_METHOD,
+                            "the service has no such method",
                         )
                         .await;
-                }
+                    }
+                },
             }
             state.finish(&topic, &reference);
         });
@@ -615,11 +833,38 @@ impl ChannelsHandler {
             .await;
             return;
         }
-        let Some(invoker) = self.registry.get_or_create(&topic).await else {
-            let message = format!("unknown service '{topic}'");
-            reject(&conn, &event, E_UNKNOWN_SERVICE, &message).await;
-            return;
+        let service_invoker = self.registry.get_or_create(&topic).await;
+        let primary_is_fallback = service_invoker.is_none();
+        let (invoker, method) = match service_invoker {
+            Some(invoker) => (invoker, request.method),
+            None => {
+                let Some(fallback) = self.config.fallback.as_ref() else {
+                    let message = format!("unknown service '{topic}'");
+                    reject(&conn, &event, E_UNKNOWN_SERVICE, &message).await;
+                    return;
+                };
+                let Some(invoker) = self.fallback_invoker().await else {
+                    let message = fallback_unavailable_message(fallback);
+                    reject(&conn, &event, E_FALLBACK_UNAVAILABLE, &message).await;
+                    return;
+                };
+                (invoker, fallback.method().to_string())
+            }
         };
+        // The fallback also answers an unknown method, so resolve it once when
+        // configured; the registry caches the invoker.
+        let fallback = self.config.fallback.clone();
+        let fallback_invoker = if fallback.is_some() {
+            self.fallback_invoker().await
+        } else {
+            None
+        };
+        let fallback_error = self
+            .config
+            .fallback
+            .as_ref()
+            .map(fallback_unavailable_message);
+        let raw_envelope = fallback_envelope(&topic, "stream", &reference, event.payload());
         let token = match state.admit(&topic, &reference) {
             Ok(token) => token,
             Err(AdmissionError::NotJoined) => {
@@ -644,98 +889,88 @@ impl ChannelsHandler {
             return;
         };
 
-        let (sink, receiver) = JsonEventSink::bounded(self.config.stream_buffer);
-
         // Acknowledge before the first event so a long stream does not trip the
         // Phoenix push timeout.
         conn.reply_ok(&event, &json!({ "ref": &reference })).await;
 
-        let method = request.method;
+        let buffer = self.config.stream_buffer;
         let args = request.args;
         crate::rt::spawn(async move {
-            let cancel = token.clone();
-            let call = futures_lite::future::or(
-                invoker.invoke_json_stream(&method, args, sink),
-                async move {
-                    cancel.cancelled().await;
-                    None
-                },
-            );
-
-            let client_for_forward = client.clone();
-            let event_for_forward = event.clone();
-            let reference_for_forward = reference.clone();
-            let forward = async move {
-                while let Ok(stream_event) = receiver.recv().await {
-                    let terminal = match stream_event {
-                        JsonStreamEvent::Next(data) => {
-                            client_for_forward
-                                .send_event(event_for_forward.build_reply(
-                                    "next",
-                                    &json!({ "ref": &reference_for_forward, "data": data }),
-                                ))
-                                .await;
-                            false
+            // The fallback method takes the raw envelope, not the service
+            // arguments the dispatch could not keep.
+            let primary_args = if primary_is_fallback {
+                json!(raw_envelope.clone())
+            } else {
+                args
+            };
+            let target = StreamTarget {
+                client: &client,
+                event: &event,
+                reference: &reference,
+                cancel: token.clone(),
+                buffer,
+            };
+            let answered = forward_stream(invoker.as_ref(), &method, primary_args, &target).await;
+            if answered.is_some() {
+                state.finish(&topic, &reference);
+                return;
+            }
+            if token.is_cancelled() {
+                complete_stream(&client, &event, &reference).await;
+                state.finish(&topic, &reference);
+                return;
+            }
+            if primary_is_fallback {
+                let message = fallback_error
+                    .as_deref()
+                    .unwrap_or("the fallback did not answer");
+                reject_stream(&client, &event, &reference, E_FALLBACK_UNAVAILABLE, message).await;
+                state.finish(&topic, &reference);
+                return;
+            }
+            match (fallback.as_ref(), fallback_invoker) {
+                (Some(fallback), Some(fallback_invoker)) => {
+                    let answered = forward_stream(
+                        fallback_invoker.as_ref(),
+                        fallback.method(),
+                        json!(raw_envelope),
+                        &target,
+                    )
+                    .await;
+                    if answered.is_none() {
+                        if token.is_cancelled() {
+                            complete_stream(&client, &event, &reference).await;
+                        } else {
+                            let message = fallback_error
+                                .as_deref()
+                                .unwrap_or("the fallback did not answer");
+                            reject_stream(
+                                &client,
+                                &event,
+                                &reference,
+                                E_FALLBACK_UNAVAILABLE,
+                                message,
+                            )
+                            .await;
                         }
-                        JsonStreamEvent::Complete => {
-                            client_for_forward
-                                .send_event(event_for_forward.build_reply(
-                                    "complete",
-                                    &json!({ "ref": &reference_for_forward }),
-                                ))
-                                .await;
-                            true
-                        }
-                        JsonStreamEvent::Accepted { delivered } => {
-                            client_for_forward
-                                .send_event(event_for_forward.build_reply(
-                                    "accepted",
-                                    &json!({
-                                        "ref": &reference_for_forward,
-                                        "delivered": delivered,
-                                    }),
-                                ))
-                                .await;
-                            true
-                        }
-                        JsonStreamEvent::Failed(error) => {
-                            let (kind, message) = map_call_error(&error);
-                            client_for_forward
-                                .send_event(event_for_forward.build_reply(
-                                    "error",
-                                    &json!({
-                                        "ref": &reference_for_forward,
-                                        "kind": kind,
-                                        "message": message,
-                                    }),
-                                ))
-                                .await;
-                            true
-                        }
-                    };
-                    if terminal {
-                        break;
                     }
                 }
-            };
-
-            let (result, ()) = futures_lite::future::zip(call, forward).await;
-            if result.is_none() {
-                if token.is_cancelled() {
-                    let _ = client
-                        .send_event(event.build_reply("complete", &json!({ "ref": &reference })))
+                (Some(_), None) => {
+                    let message = fallback_error
+                        .as_deref()
+                        .unwrap_or("the fallback did not answer");
+                    reject_stream(&client, &event, &reference, E_FALLBACK_UNAVAILABLE, message)
                         .await;
-                } else {
-                    let _ = client
-                        .send_event(event.build_reply(
-                            "error",
-                            &json!({
-                                "ref": &reference,
-                                "kind": E_UNKNOWN_METHOD,
-                                "message": "the service has no such method",
-                            }),
-                        ))
-                        .await;
+                }
+                (None, _) => {
+                    reject_stream(
+                        &client,
+                        &event,
+                        &reference,
+                        E_UNKNOWN_METHOD,
+                        "the service has no such method",
+                    )
+                    .await;
                 }
             }
             state.finish(&topic, &reference);
@@ -771,6 +1006,7 @@ impl ChannelHandler for ChannelsHandler {
     async fn connect(&self, mut conn: ChannelConn<'_>) {
         conn.insert_state(Arc::new(ConnectionState::new(
             self.config.max_calls_per_channel,
+            self.config.max_channels_per_connection,
         )));
     }
 
@@ -825,6 +1061,179 @@ async fn reject(conn: &ChannelConn<'_>, event: &ChannelEvent, kind: &str, messag
         .await;
 }
 
+/// Serializes the raw Phoenix envelope handed to a fallback service.
+///
+/// The fallback method takes a single `String`, so the gateway renders the
+/// routing-relevant fields once: the topic and event that matched nothing, the
+/// Phoenix ref that correlates the answer, and the payload it could not route.
+fn fallback_envelope(topic: &str, event: &str, reference: &str, payload: &Value) -> String {
+    json!({
+        "topic": topic,
+        "event": event,
+        "ref": reference,
+        "payload": payload,
+    })
+    .to_string()
+}
+
+/// Checks the topic accepted at join.
+fn valid_topic(topic: &str, max_len: usize) -> bool {
+    !topic.is_empty() && topic.len() <= max_len
+}
+
+/// Builds the client-facing reason of an unusable fallback target.
+fn fallback_unavailable_message(fallback: &ChannelsFallback) -> String {
+    format!(
+        "the fallback service '{}' cannot answer with method '{}'",
+        fallback.service(),
+        fallback.method()
+    )
+}
+
+/// Races a JSON call against cancellation, mapping the losing branch to `None`.
+async fn race_cancel<T>(
+    call: impl std::future::Future<Output = Option<T>>,
+    cancel: CancellationToken,
+) -> Option<T> {
+    futures_lite::future::or(call, async move {
+        cancel.cancelled().await;
+        None
+    })
+    .await
+}
+
+/// Answers a unary call with the shapes the JSON contract already publishes.
+async fn reply_unary(client: &ChannelClient, event: &ChannelEvent, result: JsonResult) {
+    match result {
+        Ok(outcome) => client.reply_ok(event, &json_reply(Some(Ok(outcome)))).await,
+        Err(error) => {
+            let (kind, message) = map_call_error(&error);
+            client
+                .reject(event, &json!({ "kind": kind, "message": message }))
+                .await;
+        }
+    }
+}
+
+/// Sends the error of a `call` as a `phx_reply`.
+async fn reject_call(client: &ChannelClient, event: &ChannelEvent, kind: &str, message: &str) {
+    client
+        .reject(event, &json!({ "kind": kind, "message": message }))
+        .await;
+}
+
+/// Sends the terminal error event of an acknowledged `stream`.
+async fn reject_stream(
+    client: &ChannelClient,
+    event: &ChannelEvent,
+    reference: &str,
+    kind: &str,
+    message: &str,
+) {
+    let _ = client
+        .send_event(event.build_reply(
+            "error",
+            &json!({ "ref": reference, "kind": kind, "message": message }),
+        ))
+        .await;
+}
+
+/// Pushes the best-effort `complete` that closes a cancelled stream.
+async fn complete_stream(client: &ChannelClient, event: &ChannelEvent, reference: &str) {
+    let _ = client
+        .send_event(event.build_reply("complete", &json!({ "ref": reference })))
+        .await;
+}
+
+/// The Phoenix side of one acknowledged stream.
+struct StreamTarget<'a> {
+    /// Client the events are pushed to.
+    client: &'a ChannelClient,
+    /// Event whose topic and join ref the pushes reuse.
+    event: &'a ChannelEvent,
+    /// Correlation id echoed in every push.
+    reference: &'a str,
+    /// Token that cuts the stream short.
+    cancel: CancellationToken,
+    /// Capacity of the service-to-forwarder channel.
+    buffer: usize,
+}
+
+/// Drives one JSON stream into the Phoenix client.
+///
+/// Returns `None` when the invoker has no such method, so a known service with
+/// an unknown method can delegate to the fallback. A cancelled call also
+/// returns `None`; the caller tells them apart with the token.
+async fn forward_stream(
+    invoker: &dyn JsonInvoker,
+    method: &str,
+    args: Value,
+    target: &StreamTarget<'_>,
+) -> Option<()> {
+    let (sink, receiver) = JsonEventSink::bounded(target.buffer);
+    let call = invoker.invoke_json_stream(method, args, sink);
+    let cancel = target.cancel.clone();
+    let cancelled = async move {
+        cancel.cancelled().await;
+        None
+    };
+    let (result, ()) = futures_lite::future::zip(
+        futures_lite::future::or(call, cancelled),
+        forward_events(receiver, target.client, target.event, target.reference),
+    )
+    .await;
+    result
+}
+
+/// Forwards the events of one stream until its terminal event.
+async fn forward_events(
+    receiver: async_channel::Receiver<JsonStreamEvent>,
+    client: &ChannelClient,
+    event: &ChannelEvent,
+    reference: &str,
+) {
+    while let Ok(stream_event) = receiver.recv().await {
+        let terminal = match stream_event {
+            JsonStreamEvent::Next(data) => {
+                client
+                    .send_event(
+                        event.build_reply("next", &json!({ "ref": reference, "data": data })),
+                    )
+                    .await;
+                false
+            }
+            JsonStreamEvent::Complete => {
+                client
+                    .send_event(event.build_reply("complete", &json!({ "ref": reference })))
+                    .await;
+                true
+            }
+            JsonStreamEvent::Accepted { delivered } => {
+                client
+                    .send_event(event.build_reply(
+                        "accepted",
+                        &json!({ "ref": reference, "delivered": delivered }),
+                    ))
+                    .await;
+                true
+            }
+            JsonStreamEvent::Failed(error) => {
+                let (kind, message) = map_call_error(&error);
+                client
+                    .send_event(event.build_reply(
+                        "error",
+                        &json!({ "ref": reference, "kind": kind, "message": message }),
+                    ))
+                    .await;
+                true
+            }
+        };
+        if terminal {
+            break;
+        }
+    }
+}
+
 /// Calls in flight on one joined service topic.
 #[derive(Default)]
 struct TopicState {
@@ -835,24 +1244,34 @@ struct TopicState {
 struct ConnectionState {
     topics: Mutex<HashMap<String, TopicState>>,
     max_calls: usize,
+    max_channels: usize,
 }
 
 impl ConnectionState {
-    fn new(max_calls: usize) -> Self {
+    fn new(max_calls: usize, max_channels: usize) -> Self {
         Self {
             topics: Mutex::new(HashMap::new()),
             max_calls: max_calls.max(1),
+            max_channels: max_channels.max(1),
         }
     }
 
     /// Marks `topic` as joined, cancelling calls left by a previous join.
-    fn join(&self, topic: &str) {
+    ///
+    /// Returns [`JoinError::Limit`] when the connection already holds
+    /// `max_channels` topics and `topic` is a new one; a re-join of a topic the
+    /// connection already holds resets it without consuming a slot.
+    fn join(&self, topic: &str) -> Result<(), JoinError> {
         let mut topics = self.lock();
+        if !topics.contains_key(topic) && topics.len() >= self.max_channels {
+            return Err(JoinError::Limit);
+        }
         if let Some(previous) = topics.insert(topic.to_string(), TopicState::default()) {
             for (_, token) in previous.calls {
                 token.cancel();
             }
         }
+        Ok(())
     }
 
     /// Leaves `topic`, cancelling every call in flight on it.
@@ -917,6 +1336,12 @@ impl ConnectionState {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
+}
+
+/// Why a topic could not be joined on a connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JoinError {
+    Limit,
 }
 
 /// Why a call could not be admitted to a topic's call table.
@@ -1000,16 +1425,19 @@ const E_UNAUTHORIZED: &str = "E_UNAUTHORIZED";
 const E_UNKNOWN_TOPIC: &str = "E_UNKNOWN_TOPIC";
 const E_UNKNOWN_SERVICE: &str = "E_UNKNOWN_SERVICE";
 const E_UNKNOWN_METHOD: &str = "E_UNKNOWN_METHOD";
+const E_INVALID_TOPIC: &str = "E_INVALID_TOPIC";
 const E_INVALID_ARGS: &str = "E_INVALID_ARGS";
 const E_INVALID_REF: &str = "E_INVALID_REF";
 const E_DUPLICATE_REF: &str = "E_DUPLICATE_REF";
 const E_NOT_JOINED: &str = "E_NOT_JOINED";
 const E_LIMIT: &str = "E_LIMIT";
 const E_CANCELLED: &str = "E_CANCELLED";
+const E_FALLBACK_UNAVAILABLE: &str = "E_FALLBACK_UNAVAILABLE";
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::json::JsonOutcome;
 
     #[test]
     fn websocket_path_appends_the_phoenix_suffix() {
@@ -1082,9 +1510,64 @@ mod tests {
     }
 
     #[test]
+    fn fallback_envelope_carries_the_routing_fields() {
+        let payload = json!({ "method": "pay", "args": { "amount": 42 } });
+        let raw = fallback_envelope("Billing", "call", "3", &payload);
+        let envelope: Value = serde_json::from_str(&raw).expect("the envelope is JSON");
+
+        assert_eq!(
+            envelope,
+            json!({
+                "topic": "Billing",
+                "event": "call",
+                "ref": "3",
+                "payload": { "method": "pay", "args": { "amount": 42 } },
+            })
+        );
+    }
+
+    #[test]
+    fn valid_topic_bounds_empty_and_over_long_names() {
+        assert!(valid_topic("Database", 255));
+        assert!(valid_topic("x", 1));
+        assert!(!valid_topic("", 255));
+        assert!(!valid_topic("xx", 1));
+    }
+
+    #[test]
+    fn the_config_defaults_disable_the_fallback() {
+        let config = ChannelsGatewayConfig::new();
+        assert!(config.fallback.is_none());
+        assert_eq!(config.max_channels_per_connection, 32);
+        assert_eq!(config.max_topic_len, 255);
+    }
+
+    #[test]
+    fn with_fallback_records_the_target() {
+        let fallback = ChannelsFallback::new("UnmatchedService", "handle");
+        let config = ChannelsGatewayConfig::new().with_fallback(fallback.clone());
+
+        assert_eq!(config.fallback.as_ref(), Some(&fallback));
+        assert_eq!(fallback.service(), "UnmatchedService");
+        assert_eq!(fallback.method(), "handle");
+    }
+
+    #[test]
+    fn connection_state_bounds_the_number_of_topics() {
+        let state = ConnectionState::new(1, 1);
+        state.join("Database").expect("the first topic is joined");
+        assert!(matches!(state.join("Billing"), Err(JoinError::Limit)));
+
+        // Re-joining a held topic resets it without consuming another slot.
+        state
+            .join("Database")
+            .expect("a re-join does not consume a slot");
+    }
+
+    #[test]
     fn connection_state_limits_then_frees_a_slot() {
-        let state = ConnectionState::new(1);
-        state.join("Database");
+        let state = ConnectionState::new(1, 32);
+        state.join("Database").expect("the topic is joined");
         let first = state
             .admit("Database", "a")
             .expect("first call is admitted");
@@ -1102,8 +1585,8 @@ mod tests {
 
     #[test]
     fn connection_state_refuses_a_duplicate_ref() {
-        let state = ConnectionState::new(2);
-        state.join("Database");
+        let state = ConnectionState::new(2, 32);
+        state.join("Database").expect("the topic is joined");
         let _first = state
             .admit("Database", "a")
             .expect("first call is admitted");
@@ -1115,7 +1598,7 @@ mod tests {
 
     #[test]
     fn connection_state_refuses_a_topic_that_was_not_joined() {
-        let state = ConnectionState::new(2);
+        let state = ConnectionState::new(2, 32);
         assert!(matches!(
             state.admit("Database", "a"),
             Err(AdmissionError::NotJoined)
@@ -1124,8 +1607,8 @@ mod tests {
 
     #[test]
     fn cancelling_one_call_does_not_cancel_its_neighbours() {
-        let state = ConnectionState::new(2);
-        state.join("Database");
+        let state = ConnectionState::new(2, 32);
+        state.join("Database").expect("the topic is joined");
         let first = state
             .admit("Database", "a")
             .expect("first call is admitted");
@@ -1140,9 +1623,11 @@ mod tests {
 
     #[test]
     fn leaving_a_topic_only_cancels_that_topic() {
-        let state = ConnectionState::new(2);
-        state.join("Database");
-        state.join("Billing");
+        let state = ConnectionState::new(2, 32);
+        state
+            .join("Database")
+            .expect("the database topic is joined");
+        state.join("Billing").expect("the billing topic is joined");
         let database = state
             .admit("Database", "a")
             .expect("the database call is admitted");
@@ -1159,22 +1644,26 @@ mod tests {
 
     #[test]
     fn rejoining_a_topic_cancels_its_previous_calls() {
-        let state = ConnectionState::new(2);
-        state.join("Database");
+        let state = ConnectionState::new(2, 32);
+        state.join("Database").expect("the topic is joined");
         let previous = state
             .admit("Database", "a")
             .expect("the first call is admitted");
 
-        state.join("Database");
+        state
+            .join("Database")
+            .expect("the re-join resets the topic");
         assert!(previous.is_cancelled());
         assert!(state.admit("Database", "a").is_ok(), "the table was reset");
     }
 
     #[test]
     fn shutdown_cancels_every_call_of_every_topic() {
-        let state = ConnectionState::new(2);
-        state.join("Database");
-        state.join("Billing");
+        let state = ConnectionState::new(2, 32);
+        state
+            .join("Database")
+            .expect("the database topic is joined");
+        state.join("Billing").expect("the billing topic is joined");
         let database = state
             .admit("Database", "a")
             .expect("the database call is admitted");
@@ -1246,11 +1735,13 @@ mod tests {
             params: &params,
             peer_addr: None,
             service: "Database",
+            known_service: true,
         };
 
         assert_eq!(context.param("token"), Some(&json!("secret")));
         assert_eq!(context.header("missing"), None);
         assert_eq!(context.service(), "Database");
+        assert!(context.is_known_service());
         assert_eq!(
             DenyAuthorizer.authorize_join(&context),
             Err("denied".to_string())

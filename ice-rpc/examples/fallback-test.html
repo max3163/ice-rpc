@@ -1,0 +1,263 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ice-rpc — test du service de repli</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+      --border: #b8bcc4;
+      --muted: #5b6270;
+      --accent: #2d6cdf;
+    }
+    body {
+      max-width: 860px;
+      margin: 2rem auto;
+      padding: 0 1rem 3rem;
+      line-height: 1.45;
+    }
+    h1 { font-size: 1.4rem; }
+    p.lead { color: var(--muted); margin-top: -.4rem; }
+    fieldset {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      margin: 1rem 0;
+      padding: .75rem 1rem 1rem;
+    }
+    legend { padding: 0 .4rem; font-weight: 600; }
+    label { display: block; margin: .6rem 0 .2rem; font-size: .92rem; }
+    input, textarea {
+      width: 100%;
+      box-sizing: border-box;
+      padding: .45rem .55rem;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      font: inherit;
+    }
+    textarea { min-height: 6.5rem; font-family: ui-monospace, monospace; }
+    .actions { display: flex; flex-wrap: wrap; gap: .5rem; margin-top: .9rem; }
+    button {
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: .45rem .8rem;
+      font: inherit;
+      cursor: pointer;
+      background: transparent;
+    }
+    button.primary { border-color: var(--accent); color: var(--accent); }
+    button:disabled { opacity: .5; cursor: not-allowed; }
+    #status { font-size: .9rem; color: var(--muted); }
+    #log {
+      min-height: 12rem;
+      max-height: 26rem;
+      overflow: auto;
+      padding: .75rem;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: color-mix(in srgb, CanvasText 4%, Canvas);
+      font-family: ui-monospace, monospace;
+      font-size: .82rem;
+      white-space: pre-wrap;
+      word-break: break-all;
+    }
+    .hint { color: var(--muted); font-size: .88rem; }
+  </style>
+</head>
+<body>
+  <h1>Service de repli ice-rpc</h1>
+  <p class="lead">
+    Cette page parle directement le protocole Phoenix Channels V2 en WebSocket.
+    Tout message dont le service ou la méthode ne correspond à rien est transmis
+    au service de repli, qui affiche l'enveloppe brute dans la console du serveur.
+  </p>
+
+  <fieldset>
+    <legend>Connexion</legend>
+    <label for="url">URL du socket</label>
+    <input id="url" spellcheck="false">
+    <p id="status">Déconnecté.</p>
+    <div class="actions">
+      <button id="connect" class="primary" type="button">Connecter</button>
+      <button id="disconnect" type="button" disabled>Déconnecter</button>
+    </div>
+  </fieldset>
+
+  <fieldset>
+    <legend>Message</legend>
+    <label for="topic">Topic (service inconnu pour déclencher le repli)</label>
+    <input id="topic" value="GhostService" spellcheck="false">
+
+    <label for="payload">Payload JSON du push</label>
+    <textarea id="payload" spellcheck="false">{
+  "method": "nimportequoi",
+  "args": { "hello": "world" }
+}</textarea>
+
+    <p class="hint">
+      Le serveur reçoit
+      <code>{"topic":"…","event":"call","ref":"…","payload":…}</code>
+      et l'imprime. Le <code>ref</code> est ajouté par cette page.
+    </p>
+
+    <div class="actions">
+      <button id="join" class="primary" type="button" disabled>Joindre le topic</button>
+      <button id="call" type="button" disabled>Envoyer call</button>
+      <button id="stream" type="button" disabled>Envoyer stream</button>
+      <button id="cancel" type="button" disabled>Annuler le dernier flux</button>
+      <button id="clear" type="button">Vider le journal</button>
+    </div>
+  </fieldset>
+
+  <pre id="log" aria-live="polite"></pre>
+
+  <script>
+    "use strict";
+
+    const logEl = document.getElementById("log");
+    const statusEl = document.getElementById("status");
+    const buttons = {
+      connect: document.getElementById("connect"),
+      disconnect: document.getElementById("disconnect"),
+      join: document.getElementById("join"),
+      call: document.getElementById("call"),
+      stream: document.getElementById("stream"),
+      cancel: document.getElementById("cancel"),
+      clear: document.getElementById("clear"),
+    };
+
+    let socket = null;
+    let joinRef = null;
+    let lastPushRef = null;
+    let refSeq = 0;
+
+    document.getElementById("url").value =
+      (location.protocol === "https:" ? "wss://" : "ws://") +
+      location.host +
+      "/socket/websocket?vsn=2.0.0";
+
+    function log(direction, value) {
+      const text = typeof value === "string" ? value : JSON.stringify(value);
+      logEl.textContent += `${direction} ${text}\n`;
+      logEl.scrollTop = logEl.scrollHeight;
+    }
+
+    function setConnected(connected) {
+      statusEl.textContent = connected ? "Connecté." : "Déconnecté.";
+      buttons.disconnect.disabled = !connected;
+      buttons.join.disabled = !connected;
+      buttons.call.disabled = !connected;
+      buttons.stream.disabled = !connected;
+      buttons.cancel.disabled = !connected;
+    }
+
+    function nextRef() {
+      refSeq += 1;
+      return String(refSeq);
+    }
+
+    function topic() {
+      return document.getElementById("topic").value.trim();
+    }
+
+    function send(frame) {
+      if (!socket || socket.readyState !== WebSocket.OPEN) {
+        log("sys", "le socket n'est pas ouvert");
+        return false;
+      }
+      socket.send(JSON.stringify(frame));
+      log("→", frame);
+      return true;
+    }
+
+    function parsePayload() {
+      try {
+        return JSON.parse(document.getElementById("payload").value);
+      } catch (error) {
+        log("sys", `payload JSON invalide : ${error.message}`);
+        return null;
+      }
+    }
+
+    function connect() {
+      if (socket) {
+        socket.close();
+      }
+      joinRef = null;
+      lastPushRef = null;
+
+      const url = document.getElementById("url").value.trim();
+      log("sys", `connexion à ${url}`);
+      socket = new WebSocket(url);
+
+      socket.addEventListener("open", () => {
+        log("sys", "socket ouvert");
+        setConnected(true);
+      });
+      socket.addEventListener("close", (event) => {
+        log("sys", `socket fermé (code ${event.code})`);
+        joinRef = null;
+        setConnected(false);
+      });
+      socket.addEventListener("error", () => {
+        log("sys", "erreur de socket");
+      });
+      socket.addEventListener("message", (event) => {
+        let frame = event.data;
+        try {
+          frame = JSON.parse(event.data);
+        } catch {
+          // Le serveur n'envoie que du JSON ; on garde le texte brut sinon.
+        }
+        log("←", frame);
+      });
+    }
+
+    function join() {
+      const name = topic();
+      if (!name) {
+        log("sys", "le topic est vide");
+        return;
+      }
+      const ref = nextRef();
+      joinRef = ref;
+      send([ref, ref, name, "phx_join", {}]);
+    }
+
+    function push(eventName) {
+      if (joinRef === null) {
+        log("sys", "joignez d'abord un topic");
+        return;
+      }
+      const payload = parsePayload();
+      if (payload === null) {
+        return;
+      }
+      const ref = nextRef();
+      lastPushRef = ref;
+      send([joinRef, ref, topic(), eventName, payload]);
+    }
+
+    function cancel() {
+      if (joinRef === null || lastPushRef === null) {
+        log("sys", "aucun flux à annuler");
+        return;
+      }
+      send([joinRef, nextRef(), topic(), "cancel", { ref: lastPushRef }]);
+    }
+
+    buttons.connect.addEventListener("click", connect);
+    buttons.disconnect.addEventListener("click", () => socket && socket.close());
+    buttons.join.addEventListener("click", join);
+    buttons.call.addEventListener("click", () => push("call"));
+    buttons.stream.addEventListener("click", () => push("stream"));
+    buttons.cancel.addEventListener("click", cancel);
+    buttons.clear.addEventListener("click", () => {
+      logEl.textContent = "";
+    });
+
+    setConnected(false);
+  </script>
+</body>
+</html>

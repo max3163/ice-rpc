@@ -2,7 +2,7 @@
 # Full release of the ice-rpc workspace.
 #
 #   scripts/release.sh [patch|minor|major] [--yes] [--dry-run]
-#   scripts/release.sh --resume [--yes]
+#   scripts/release.sh --resume [--retag] [--yes] [--dry-run]
 #
 # The release starts from a clean `main` exactly at `origin/main`. It bumps the
 # shared workspace version, creates the release commit and the tag (cargo-release
@@ -13,7 +13,8 @@
 #
 # `--resume` performs the push and the publication for a tag that already exists
 # on `HEAD`, without bumping anything. Use it after `version-*` or an interrupted
-# release.
+# release. If later commits were added after the bump, `--retag` moves the tag
+# onto `HEAD` first, so the published tag matches the pushed commit.
 #
 # `cargo release` handles the version bump, the release commit and the local tag
 # (with `push = false` from `[workspace.metadata.release]`). This script adds the
@@ -46,10 +47,12 @@ fi
 
 dry_run=false
 assume_yes=false
+retag=false
 for arg in "$@"; do
     case "$arg" in
         --) ;;
         --dry-run) dry_run=true ;;
+        --retag) retag=true ;;
         --yes|-y) assume_yes=true ;;
         -h|--help)
             sed -n '2,30p' "$0"
@@ -70,6 +73,10 @@ if [[ "$resume" != true ]]; then
             exit 2
             ;;
     esac
+fi
+if [[ "$retag" == true && "$resume" != true ]]; then
+    echo "release: --retag only applies with --resume" >&2
+    exit 2
 fi
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -123,6 +130,9 @@ if [[ "$dry_run" == true ]]; then
         cargo release "$level" --workspace --no-publish --no-confirm --quiet
     fi
     echo "release: dry run complete; the real run would then:"
+    if [[ "$retag" == true ]]; then
+        echo "  move $tag onto HEAD"
+    fi
     echo "  git push --atomic ${GIT_REMOTE:-origin} main $tag"
     echo "  cargo publish --locked for: ${RELEASE_CRATES:-ice-rpc-rx ice-rpc-macros ice-rpc ice-rpc-nodejs}"
     exit 0
@@ -149,8 +159,14 @@ if [[ "$resume" == true ]]; then
         exit 1
     fi
     if [[ "$(git rev-parse "$tag^{}")" != "$(git rev-parse HEAD)" ]]; then
-        echo "release: cannot resume: $tag does not point at HEAD" >&2
-        exit 1
+        if [[ "$retag" == true ]]; then
+            echo "release: moving $tag onto HEAD"
+            git tag -f -a "$tag" -m "release: ice-rpc v$next"
+        else
+            echo "release: cannot resume: $tag does not point at HEAD" >&2
+            echo "release: commit the later changes, or add --retag to move $tag onto HEAD" >&2
+            exit 1
+        fi
     fi
 else
     git fetch --tags "$remote"

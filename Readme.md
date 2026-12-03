@@ -1545,7 +1545,7 @@ cargo make release-patch -- --yes  # skip the confirmation prompt
 
 The task runs the same checks as CI (format, clippy, workspace tests, the gateway surface and its round trip), then bumps the version, synchronizes `gateway_nodejs/package.json` and its lock file, creates the release commit and the tag, pushes the commit and the tag atomically, and publishes the crates in dependency order. It waits for each version to appear in the registry before publishing the crate that depends on it.
 
-`release-resume` finishes a release that was bumped locally with `version-*`, or interrupted after the tag was created: it pushes the commit and the tag, then publishes the crates, without bumping again.
+`release-resume` finishes a release that was bumped locally with `version-*`, or interrupted after the tag was created: it pushes the commit and the tag, then publishes the crates, without bumping again. If commits were added after the bump, `cargo make release-resume -- --retag` moves the tag onto `HEAD` first, so the pushed tag and the published source match.
 
 `gateway_nodejs` is **not** published to npm: the reference addon stays in the repository, and an addon is built and published by whoever owns the services it serves. The `release-*` tasks force `workspace = false`, so cargo-make runs them once from the workspace root.
 

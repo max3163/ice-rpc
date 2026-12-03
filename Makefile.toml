@@ -665,23 +665,29 @@ workspace = false
 command = "${BASH}"
 args = ["scripts/release.sh", "patch", "--dry-run"]
 
+[tasks.release-resume]
+description = "Push the current release tag and publish the crates, without bumping"
+workspace = false
+command = "${BASH}"
+args = ["scripts/release.sh", "--resume", "${@}"]
+
 [tasks.version-patch]
-description = "Bump patch version and tag locally, without publish or push"
+description = "Local only: bump patch, commit and tag; no push, no publish (use release-patch)"
 workspace = false
 command = "cargo"
-args = ["release", "patch", "--workspace", "--no-publish", "--no-confirm", "--execute"]
+args = ["release", "patch", "--workspace", "--no-publish", "--no-confirm", "--quiet", "--execute"]
 
 [tasks.version-minor]
-description = "Bump minor version and tag locally, without publish or push"
+description = "Local only: bump minor, commit and tag; no push, no publish (use release-minor)"
 workspace = false
 command = "cargo"
-args = ["release", "minor", "--workspace", "--no-publish", "--no-confirm", "--execute"]
+args = ["release", "minor", "--workspace", "--no-publish", "--no-confirm", "--quiet", "--execute"]
 
 [tasks.version-major]
-description = "Bump major version and tag locally, without publish or push"
+description = "Local only: bump major, commit and tag; no push, no publish (use release-major)"
 workspace = false
 command = "cargo"
-args = ["release", "major", "--workspace", "--no-publish", "--no-confirm", "--execute"]
+args = ["release", "major", "--workspace", "--no-publish", "--no-confirm", "--quiet", "--execute"]
 
 [tasks.release-checks]
 description = "Format, lint and test the workspace before a release"

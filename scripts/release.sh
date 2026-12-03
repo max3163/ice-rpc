@@ -2,6 +2,7 @@
 # Full release of the ice-rpc workspace.
 #
 #   scripts/release.sh [patch|minor|major] [--yes] [--dry-run]
+#   scripts/release.sh --resume [--yes]
 #
 # The release starts from a clean `main` exactly at `origin/main`. It bumps the
 # shared workspace version, creates the release commit and the tag (cargo-release
@@ -9,6 +10,10 @@
 # commit and the tag atomically, then publishes the Rust crates in dependency
 # order. The reference addon is deliberately not published: an addon belongs to
 # whoever owns the services it serves.
+#
+# `--resume` performs the push and the publication for a tag that already exists
+# on `HEAD`, without bumping anything. Use it after `version-*` or an interrupted
+# release.
 #
 # `cargo release` handles the version bump, the release commit and the local tag
 # (with `push = false` from `[workspace.metadata.release]`). This script adds the
@@ -27,15 +32,23 @@
 
 set -euo pipefail
 
-level="${1:-patch}"
-if [[ $# -gt 0 ]]; then
+resume=false
+level="patch"
+if [[ "${1:-}" == "--resume" ]]; then
+    resume=true
     shift
+else
+    level="${1:-patch}"
+    if [[ $# -gt 0 ]]; then
+        shift
+    fi
 fi
 
 dry_run=false
 assume_yes=false
 for arg in "$@"; do
     case "$arg" in
+        --) ;;
         --dry-run) dry_run=true ;;
         --yes|-y) assume_yes=true ;;
         -h|--help)
@@ -49,13 +62,15 @@ for arg in "$@"; do
     esac
 done
 
-case "$level" in
-    patch|minor|major) ;;
-    *)
-        echo "release: level must be patch, minor or major (got '$level')" >&2
-        exit 2
-        ;;
-esac
+if [[ "$resume" != true ]]; then
+    case "$level" in
+        patch|minor|major) ;;
+        *)
+            echo "release: level must be patch, minor or major (got '$level')" >&2
+            exit 2
+            ;;
+    esac
+fi
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root"
@@ -67,23 +82,28 @@ if [[ ! "$current" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
     echo "release: unsupported workspace version '$current' (expected x.y.z)" >&2
     exit 1
 fi
-major="${BASH_REMATCH[1]}"
-minor="${BASH_REMATCH[2]}"
-patch="${BASH_REMATCH[3]}"
-case "$level" in
-    major)
-        major=$((major + 1))
-        minor=0
-        patch=0
-        ;;
-    minor)
-        minor=$((minor + 1))
-        patch=0
-        ;;
-    patch) patch=$((patch + 1)) ;;
-esac
-next="$major.$minor.$patch"
-tag="v$next"
+if [[ "$resume" == true ]]; then
+    next="$current"
+    tag="v$next"
+else
+    major="${BASH_REMATCH[1]}"
+    minor="${BASH_REMATCH[2]}"
+    patch="${BASH_REMATCH[3]}"
+    case "$level" in
+        major)
+            major=$((major + 1))
+            minor=0
+            patch=0
+            ;;
+        minor)
+            minor=$((minor + 1))
+            patch=0
+            ;;
+        patch) patch=$((patch + 1)) ;;
+    esac
+    next="$major.$minor.$patch"
+    tag="v$next"
+fi
 
 node_current="$(awk -F'"' '/^  "version":/ { print $4; exit }' gateway_nodejs/package.json)"
 if [[ "$node_current" != "$current" ]]; then
@@ -92,10 +112,16 @@ if [[ "$node_current" != "$current" ]]; then
     exit 1
 fi
 
-echo "release: $current -> $next ($level), tag $tag"
+if [[ "$resume" == true ]]; then
+    echo "release: resume $tag (no version bump)"
+else
+    echo "release: $current -> $next ($level), tag $tag"
+fi
 
 if [[ "$dry_run" == true ]]; then
-    cargo release "$level" --workspace --no-publish --no-confirm
+    if [[ "$resume" != true ]]; then
+        cargo release "$level" --workspace --no-publish --no-confirm --quiet
+    fi
     echo "release: dry run complete; the real run would then:"
     echo "  git push --atomic ${GIT_REMOTE:-origin} main $tag"
     echo "  cargo publish --locked for: ${RELEASE_CRATES:-ice-rpc-rx ice-rpc-macros ice-rpc ice-rpc-nodejs}"
@@ -117,18 +143,29 @@ if [[ -n "$(git status --porcelain)" ]]; then
 fi
 
 remote="${GIT_REMOTE:-origin}"
-git fetch --tags "$remote"
-if [[ "$(git rev-parse HEAD)" != "$(git rev-parse "$remote/main")" ]]; then
-    echo "release: main must be exactly at $remote/main (pull or push first)" >&2
-    exit 1
-fi
-if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
-    echo "release: tag $tag already exists locally" >&2
-    exit 1
-fi
-if git ls-remote --exit-code --tags "$remote" "refs/tags/$tag" >/dev/null 2>&1; then
-    echo "release: tag $tag already exists on $remote" >&2
-    exit 1
+if [[ "$resume" == true ]]; then
+    if ! git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+        echo "release: cannot resume: tag $tag does not exist locally" >&2
+        exit 1
+    fi
+    if [[ "$(git rev-parse "$tag^{}")" != "$(git rev-parse HEAD)" ]]; then
+        echo "release: cannot resume: $tag does not point at HEAD" >&2
+        exit 1
+    fi
+else
+    git fetch --tags "$remote"
+    if [[ "$(git rev-parse HEAD)" != "$(git rev-parse "$remote/main")" ]]; then
+        echo "release: main must be exactly at $remote/main (pull or push first)" >&2
+        exit 1
+    fi
+    if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+        echo "release: tag $tag already exists locally" >&2
+        exit 1
+    fi
+    if git ls-remote --exit-code --tags "$remote" "refs/tags/$tag" >/dev/null 2>&1; then
+        echo "release: tag $tag already exists on $remote" >&2
+        exit 1
+    fi
 fi
 
 if [[ "$assume_yes" != true ]]; then
@@ -149,11 +186,13 @@ fi
 # metadata keeps it from pushing; `--no-publish` keeps it from publishing,
 # because the order and the index wait are handled below.
 
-cargo release "$level" --workspace --no-publish --no-confirm --execute
+if [[ "$resume" != true ]]; then
+    cargo release "$level" --workspace --no-publish --no-confirm --quiet --execute
 
-if ! git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
-    echo "release: cargo release did not create $tag; nothing was pushed" >&2
-    exit 1
+    if ! git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+        echo "release: cargo release did not create $tag; nothing was pushed" >&2
+        exit 1
+    fi
 fi
 
 # --- push --------------------------------------------------------------------

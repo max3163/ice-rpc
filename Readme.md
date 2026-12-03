@@ -1518,7 +1518,7 @@ so an unstaged edit is never swept into the commit. Undo with
 
 ---
 
-## Release (version bump)
+## Release
 
 The project version lives in a single place: the `[workspace.package]` section of the root `Cargo.toml`. Every Rust crate inherits it through `version.workspace = true` — `ice-rpc-nodejs`, the Node.js engine, included — and every inter-crate **dependency requirement** (`ice-rpc` → `ice-rpc-macros`, `ice-rpc-nodejs` → `ice-rpc`, an addon → `ice-rpc-nodejs`) is shared via `[workspace.dependencies]`. The Node.js gateway version (`gateway_nodejs/package.json` and `gateway_nodejs/package-lock.json`) is kept in sync by `cargo release` through `pre-release-replacements`.
 
@@ -1526,70 +1526,47 @@ The project version lives in a single place: the `[workspace.package]` section o
 
 - [`cargo-make`](https://github.com/sagiegurari/cargo-make) : `cargo install cargo-make`
 - [`cargo-release`](https://github.com/crate-ci/cargo-release) : `cargo install cargo-release`
+- a crates.io token (`cargo login`, or `CARGO_REGISTRY_TOKEN`)
+- push access to the remote
 
-The git working tree must be clean (all changes committed) before running a release.
+The git working tree must be clean, and `main` must be exactly at `origin/main`, before running a release.
 
-### Bump the version
-
-Run `cargo release` **directly from the workspace root**. Do **not** use the
-`cargo make release-*` tasks: cargo-make's workspace flow runs the task once
-per member, re-bumping the whole workspace each time and ending with
-`Task "release-patch" not found` on `ice-rpc-macros-tests`.
+### One command
 
 ```bash
-# patch : 0.1.0 -> 0.1.1
+cargo make release                 # patch
+cargo make release-minor
+cargo make release-major
+
+cargo make release-dry-run         # preview, no change
+cargo make release-patch -- --yes  # skip the confirmation prompt
+```
+
+The task runs the same checks as CI (format, clippy, workspace tests, the gateway surface and its round trip), then bumps the version, synchronizes `gateway_nodejs/package.json` and its lock file, creates the release commit and the tag, pushes the commit and the tag atomically, and publishes the crates in dependency order. It waits for each version to appear in the registry before publishing the crate that depends on it.
+
+`gateway_nodejs` is **not** published to npm: the reference addon stays in the repository, and an addon is built and published by whoever owns the services it serves. The `release-*` tasks force `workspace = false`, so cargo-make runs them once from the workspace root.
+
+### Manual equivalent
+
+`version-patch`, `version-minor` and `version-major` keep the bump-only behaviour: they bump, commit and tag locally, without publish or push. The remaining steps, if driven by hand, are:
+
+```bash
 cargo release patch --workspace --no-publish --no-confirm --execute
+cargo release patch --workspace --no-publish --no-confirm   # dry run
 
-# minor : 0.1.0 -> 0.2.0
-cargo release minor --workspace --no-publish --no-confirm --execute
-
-# major : 0.1.0 -> 1.0.0
-cargo release major --workspace --no-publish --no-confirm --execute
-```
-
-This:
-
-1. bumps the Rust version (single source in `[workspace.package]`, inherited by `ice-rpc-nodejs` too) and every inter-crate dependency requirement declared in `[workspace.dependencies]` (`ice-rpc-macros`, `ice-rpc-rx`, `ice-rpc`, `ice-rpc-nodejs`);
-2. refreshes `Cargo.lock`;
-3. commits **everything** with the message configured in `[workspace.metadata.release]`;
-4. creates the git tag `vX.Y.Z`.
-
-`cargo release` never publishes to crates.io (`--no-publish`) nor pushes to the remote (`push = false` in `Cargo.toml`).
-
-### Manual dry-run
-
-```bash
-cargo release patch --workspace --no-publish --no-confirm
-```
-
-> By default `cargo release` runs in dry-run mode; `--execute` actually performs the release.
-
-### Publish to crates.io
-
-Publish the crates **in dependency order** (`ice-rpc` depends on both `ice-rpc-rx`
-and `ice-rpc-macros` by version; `ice-rpc-nodejs` depends on `ice-rpc`):
-
-```bash
 cargo login                       # once per machine
-
 cargo publish -p ice-rpc-rx       # the reactive layer, without iceoryx2
 cargo publish -p ice-rpc-macros
 cargo publish -p ice-rpc
 cargo publish -p ice-rpc-nodejs   # the Node.js engine addons build on
+
+git push origin main
+git push origin vX.Y.Z
 ```
 
 Do **not** publish `gateway_nodejs` (the reference addon), `examples/common` or
 `ice-rpc-macros-tests`. `gateway_nodejs` stays in the repository: an addon is built
 and published by whoever owns the services it serves.
-
-### Push the commit and the tag
-
-`push = false` keeps the release commit/tag local; push them manually:
-
-```bash
-git push origin main
-git push origin vX.Y.Z
-```
 
 ---
 

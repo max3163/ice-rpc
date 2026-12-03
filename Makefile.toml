@@ -15,6 +15,9 @@
 #   cargo make rx-test                  # Test the reactive layer alone (no iceoryx2 involved)
 #   cargo make provider-release         # Same, compiled in release
 #   cargo make provider-context-nodejs  # Run the Node.js provider example
+#   cargo make release                  # Full release: checks, bump, tag, push, publish
+#   cargo make release-minor            # Same, at the minor level
+#   cargo make release-dry-run          # Preview the next patch release
 #
 # Short Cargo aliases are available too (see `.cargo/config.toml`):
 #   cargo provider | cargo consumer | cargo state | cargo probe
@@ -62,12 +65,14 @@ args = ["build", "--workspace", "--release"]
 
 [tasks.build-gateway]
 description = "Compile the NAPI-RS gateway-nodejs addon"
+workspace = false
 command = "npm"
 args = ["run", "build"]
 cwd = "${GATEWAY_DIR}"
 
 [tasks.build-gateway-debug]
 description = "Compile the NAPI-RS addon in debug mode"
+workspace = false
 command = "npm"
 args = ["run", "build:debug"]
 cwd = "${GATEWAY_DIR}"
@@ -546,20 +551,24 @@ args = ["clean"]
 
 [tasks.test-rust]
 description = "Run the Rust unit tests"
+workspace = false
 command = "cargo"
 args = ["test", "--workspace"]
 
 [tasks.test-gateway]
 description = "Run the gateway tests: the Rust units and the addon's surface"
+workspace = false
 dependencies = ["test-gateway-rust", "gateway-test"]
 
 [tasks.test-gateway-rust]
 description = "Run the gateway Rust unit tests"
+workspace = false
 command = "cargo"
 args = ["test", "--package", "gateway-nodejs"]
 
 [tasks.gateway-test]
 description = "Check the addon's surface (builds it first; no bus, no spawn)"
+workspace = false
 dependencies = ["build-gateway-debug"]
 command = "npm"
 args = ["test"]
@@ -567,6 +576,7 @@ cwd = "${GATEWAY_DIR}"
 
 [tasks.gateway-e2e]
 description = "Two-process round trip through the IPC bus (builds the addon first)"
+workspace = false
 dependencies = ["build-gateway-debug"]
 command = "npm"
 args = ["run", "test:e2e"]
@@ -581,6 +591,7 @@ cwd = "${GATEWAY_DIR}"
 
 [tasks.test-all]
 description = "Run all tests"
+workspace = false
 dependencies = ["test-rust", "test-gateway"]
 
 # =============================================================================
@@ -603,23 +614,94 @@ cwd = "${CARGO_MAKE_WORKSPACE_WORKING_DIRECTORY}"
 
 # =============================================================================
 # RELEASE
+#
+# `release*` performs the whole release: the CI checks, the version bump, the
+# Node.js package version sync, one release commit and tag, an atomic push, then
+# crates.io publication in dependency order and the npm addon.
+#
+# It refuses to start unless the working tree is clean and `main` is exactly at
+# `origin/main`. The checks run before the bump, so a failure leaves the tree
+# untouched. The confirmation prompt is skipped with `--yes`:
+#
+#   cargo make release                  # patch (default)
+#   cargo make release-minor
+#   cargo make release-major
+#   cargo make release-dry-run          # preview, no change
+#   cargo make release-patch -- --yes   # non-interactive
+#
+# `version-*` keeps the previous behaviour: bump, commit and tag locally, with
+# no publish and no push, for a release driven by hand.
 # =============================================================================
 
 [tasks.release]
-description = "Bump the whole project version (Rust + Node.js) — patch by default"
+description = "Full patch release: checks, bump, tag, push, publish crates"
+workspace = false
 dependencies = ["release-patch"]
 
 [tasks.release-patch]
-description = "Bump patch version: 0.1.0 -> 0.1.1"
+description = "Full patch release: checks, bump, tag, push, publish crates"
+dependencies = ["release-checks"]
+workspace = false
+command = "${BASH}"
+args = ["scripts/release.sh", "patch", "${@}"]
+
+[tasks.release-minor]
+description = "Full minor release: checks, bump, tag, push, publish crates"
+dependencies = ["release-checks"]
+workspace = false
+command = "${BASH}"
+args = ["scripts/release.sh", "minor", "${@}"]
+
+[tasks.release-major]
+description = "Full major release: checks, bump, tag, push, publish crates"
+dependencies = ["release-checks"]
+workspace = false
+command = "${BASH}"
+args = ["scripts/release.sh", "major", "${@}"]
+
+[tasks.release-dry-run]
+description = "Preview the next patch release without changing anything"
+workspace = false
+command = "${BASH}"
+args = ["scripts/release.sh", "patch", "--dry-run"]
+
+[tasks.version-patch]
+description = "Bump patch version and tag locally, without publish or push"
+workspace = false
 command = "cargo"
 args = ["release", "patch", "--workspace", "--no-publish", "--no-confirm", "--execute"]
 
-[tasks.release-minor]
-description = "Bump minor version: 0.1.0 -> 0.2.0"
+[tasks.version-minor]
+description = "Bump minor version and tag locally, without publish or push"
+workspace = false
 command = "cargo"
 args = ["release", "minor", "--workspace", "--no-publish", "--no-confirm", "--execute"]
 
-[tasks.release-major]
-description = "Bump major version: 0.1.0 -> 1.0.0"
+[tasks.version-major]
+description = "Bump major version and tag locally, without publish or push"
+workspace = false
 command = "cargo"
 args = ["release", "major", "--workspace", "--no-publish", "--no-confirm", "--execute"]
+
+[tasks.release-checks]
+description = "Format, lint and test the workspace before a release"
+workspace = false
+dependencies = ["release-fmt", "release-clippy", "release-clippy-nodejs", "test-all", "gateway-e2e"]
+
+[tasks.release-fmt]
+description = "Check the formatting of the whole workspace"
+workspace = false
+command = "cargo"
+args = ["fmt", "--all", "--", "--check"]
+
+[tasks.release-clippy]
+description = "Lint the Rust workspace with the CI feature set"
+workspace = false
+command = "cargo"
+args = ["clippy", "--workspace", "--exclude", "gateway-nodejs", "--exclude", "ice-rpc-nodejs", "--all-targets", "--features", "tokio,http-tokio,json,tracing", "--", "-D", "warnings"]
+
+[tasks.release-clippy-nodejs]
+description = "Lint the Node.js engine and the reference addon"
+workspace = false
+command = "cargo"
+args = ["clippy", "-p", "gateway-nodejs", "-p", "ice-rpc-nodejs", "--all-targets", "--", "-D", "warnings"]

@@ -362,10 +362,15 @@ impl JsonFallback {
     ///
     /// The envelope is a JSON **string**, because the fallback method declares a
     /// single `String` argument — the same convention the Phoenix Channels
-    /// fallback uses.
+    /// fallback uses. `args` is moved into the envelope, not re-serialized: the
+    /// caller keeps no copy.
     #[must_use]
     pub fn envelope(service: &str, method: &str, args: Value) -> String {
-        serde_json::json!({ "service": service, "method": method, "args": args }).to_string()
+        let mut envelope = serde_json::Map::with_capacity(3);
+        envelope.insert("service".to_owned(), Value::String(service.to_owned()));
+        envelope.insert("method".to_owned(), Value::String(method.to_owned()));
+        envelope.insert("args".to_owned(), args);
+        Value::Object(envelope).to_string()
     }
 }
 
@@ -384,6 +389,50 @@ pub enum JsonStreamEvent {
     },
     /// The call failed; this is terminal.
     Failed(JsonCallError),
+}
+
+/// Serializes an event exactly as [`stream_reply`] builds it.
+///
+/// This lets a transport that writes JSON text stream the envelope with
+/// `serde_json::to_writer` or `to_string` instead of materializing the
+/// intermediate [`Value`]. Both routes carry the same members and values; only
+/// the member order can differ, because a JSON object is unordered and
+/// `serde_json`'s default map sorts keys while this implementation emits them in
+/// declaration order. Compare values, not text, when asserting equivalence.
+impl serde::Serialize for JsonStreamEvent {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+
+        match self {
+            Self::Next(data) => {
+                let mut event = serializer.serialize_struct("JsonStreamEvent", 2)?;
+                event.serialize_field("kind", "next")?;
+                event.serialize_field("data", data)?;
+                event.end()
+            }
+            Self::Complete => {
+                let mut event = serializer.serialize_struct("JsonStreamEvent", 1)?;
+                event.serialize_field("kind", "complete")?;
+                event.end()
+            }
+            Self::Accepted { delivered } => {
+                let mut event = serializer.serialize_struct("JsonStreamEvent", 2)?;
+                event.serialize_field("kind", "accepted")?;
+                event.serialize_field("delivered", delivered)?;
+                event.end()
+            }
+            Self::Failed(error) => {
+                let mut event = serializer.serialize_struct("JsonStreamEvent", 3)?;
+                event.serialize_field("kind", "error")?;
+                event.serialize_field("code", error.code())?;
+                event.serialize_field("message", &error.to_string())?;
+                event.end()
+            }
+        }
+    }
 }
 
 /// Bounded event sink of one streamed call.
@@ -681,6 +730,19 @@ where
 
 // ── Reply envelopes: the one mapping every JSON consumer repeats ─────────────
 
+/// Builds `{ "kind": kind, "data": data }` by moving `data` into the envelope.
+///
+/// `serde_json::json!` routes every expression through `to_value`, which
+/// re-serializes an already-built [`Value`] and therefore deep-clones it. The
+/// helpers that carry a caller-provided [`Value`] use this builder instead, so
+/// the payload is moved rather than copied.
+fn with_data(kind: &'static str, data: Value) -> Value {
+    let mut envelope = serde_json::Map::with_capacity(2);
+    envelope.insert("kind".to_owned(), Value::String(kind.to_owned()));
+    envelope.insert("data".to_owned(), data);
+    Value::Object(envelope)
+}
+
 /// Builds the transport-neutral envelope of a unary reply.
 ///
 /// This is the mapping each JSON consumer repeats today: `Some(Ok(…))` becomes
@@ -693,6 +755,9 @@ where
 /// wire shape (`{ "status", … }` for HTTP, a Phoenix `phx_reply`) keeps it, and
 /// an application embedding the JSON view may adapt the body; only `code()` is
 /// needed to stay portable.
+///
+/// The payload of a [`JsonOutcome::Value`] is moved into the envelope, never
+/// cloned.
 ///
 /// # Example
 ///
@@ -712,7 +777,7 @@ where
 #[must_use]
 pub fn json_reply(reply: Option<JsonResult>) -> Value {
     match reply {
-        Some(Ok(JsonOutcome::Value(data))) => serde_json::json!({ "kind": "value", "data": data }),
+        Some(Ok(JsonOutcome::Value(data))) => with_data("value", data),
         Some(Ok(JsonOutcome::Nothing)) => serde_json::json!({ "kind": "nothing" }),
         Some(Ok(JsonOutcome::Accepted { delivered })) => {
             serde_json::json!({ "kind": "accepted", "delivered": delivered })
@@ -736,8 +801,9 @@ pub fn json_reply(reply: Option<JsonResult>) -> Value {
 ///
 /// The counterpart of [`json_reply`] for a stream: `Next` becomes
 /// `{ "kind": "next", "data": … }`, the terminal events become `complete`,
-/// `accepted` or a terminal `error`. Both helpers take their payload by value,
-/// so a reply never clones the JSON tree it carries.
+/// `accepted` or a terminal `error`. Both helpers take their payload by value
+/// and move it into the envelope, so a reply never clones the JSON tree it
+/// carries.
 ///
 /// # Example
 ///
@@ -757,7 +823,7 @@ pub fn json_reply(reply: Option<JsonResult>) -> Value {
 #[must_use]
 pub fn stream_reply(event: JsonStreamEvent) -> Value {
     match event {
-        JsonStreamEvent::Next(data) => serde_json::json!({ "kind": "next", "data": data }),
+        JsonStreamEvent::Next(data) => with_data("next", data),
         JsonStreamEvent::Complete => serde_json::json!({ "kind": "complete" }),
         JsonStreamEvent::Accepted { delivered } => {
             serde_json::json!({ "kind": "accepted", "delivered": delivered })
@@ -976,6 +1042,53 @@ mod tests {
                 "message": "link down",
             })
         );
+    }
+
+    #[test]
+    fn the_reply_envelopes_hold_the_same_value_as_the_previous_json_macro_form() {
+        // `json!` is the reference: it is what the helpers used before the
+        // payload was moved. JSON object member order is not significant, so the
+        // assertion is on the value and never on the serialized text.
+        let value = serde_json::json!({
+            "name": "Alice",
+            "tags": [true, null, "x"],
+            "nested": { "n": 42, "f": -0.0 },
+        });
+
+        assert_eq!(
+            json_reply(Some(Ok(JsonOutcome::Value(value.clone())))),
+            serde_json::json!({ "kind": "value", "data": value }),
+            "a moved payload must produce the same value as the copying form"
+        );
+
+        let value = serde_json::json!({
+            "name": "Alice",
+            "tags": [true, null, "x"],
+            "nested": { "n": 42, "f": -0.0 },
+        });
+        assert_eq!(
+            stream_reply(JsonStreamEvent::Next(value.clone())),
+            serde_json::json!({ "kind": "next", "data": value }),
+            "a moved event payload must produce the same value as the copying form"
+        );
+    }
+
+    #[test]
+    fn a_serialized_stream_event_matches_the_reply_envelope() {
+        let value = serde_json::json!({ "name": "Alice", "tags": [true, null] });
+        for event in [
+            JsonStreamEvent::Next(value.clone()),
+            JsonStreamEvent::Complete,
+            JsonStreamEvent::Accepted { delivered: true },
+            JsonStreamEvent::Failed(JsonCallError::Business(String::from("denied"))),
+            JsonStreamEvent::Failed(JsonCallError::Transport(String::from("link down"))),
+        ] {
+            assert_eq!(
+                serde_json::to_value(&event).expect("a JSON event is always serializable"),
+                stream_reply(event),
+                "`Serialize` and `stream_reply` must agree on the envelope"
+            );
+        }
     }
 
     /// A minimal host: echoes the arguments as one event.

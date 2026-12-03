@@ -601,13 +601,6 @@ command = "cargo"
 args = ["bench", "-p", "ice-rpc"]
 cwd = "${CARGO_MAKE_WORKSPACE_WORKING_DIRECTORY}"
 
-[tasks.validate-c7]
-description = "Validate the native node liveness (C7): clean shutdown, SIGKILL, cost"
-workspace = false
-command = "${BASH}"
-args = ["scripts/validate-node-liveness.sh"]
-cwd = "${CARGO_MAKE_WORKSPACE_WORKING_DIRECTORY}"
-
 # =============================================================================
 # RELEASE
 # =============================================================================

@@ -807,6 +807,17 @@ fn json_response(conn: Conn, status: u16, value: Value) -> Conn {
         .halt()
 }
 
+/// Builds the `200` body `{ "status": "ok", "data": … }`, moving `data` in.
+///
+/// `serde_json::json!` would route the decoded payload through `to_value` and
+/// deep-clone it; this builder moves the value the dispatcher already owns.
+fn ok_body(data: Value) -> Value {
+    let mut body = serde_json::Map::with_capacity(2);
+    body.insert("status".to_owned(), Value::String("ok".to_owned()));
+    body.insert("data".to_owned(), data);
+    Value::Object(body)
+}
+
 /// Converts the HTTP query params into a JSON object.
 ///
 /// Scalar values are interpreted as JSON:
@@ -908,11 +919,7 @@ async fn invoke_service(
     };
 
     match result {
-        Ok(JsonOutcome::Value(data)) => json_response(
-            conn,
-            200,
-            serde_json::json!({ "status": "ok", "data": data }),
-        ),
+        Ok(JsonOutcome::Value(data)) => json_response(conn, 200, ok_body(data)),
         // A completion without a value is legitimate: no `data`, not a failure.
         Ok(JsonOutcome::Nothing) => json_response(conn, 200, serde_json::json!({ "status": "ok" })),
         // One-way methods never answer: `202 Accepted`, `delivered: false` included.

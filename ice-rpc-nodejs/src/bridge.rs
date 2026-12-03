@@ -252,6 +252,18 @@ fn invalid_envelope(message: &'static str) -> GatewayError {
 const REMOVED_ENVELOPE: &str = "the `{ type, data }` envelope was removed: use `{ data }` or `{ error }` \
      (resolveNodejsCall), and `emitNodejsEvent(correlationId, { data })`";
 
+/// Builds `{ "type": event_type, "data": data }`, moving `data` in.
+///
+/// `serde_json::json!` would route the payload through `to_value` and deep-clone
+/// it; the bridge owns the value it removed from the JavaScript envelope, so it
+/// moves it instead.
+fn typed_envelope(event_type: &'static str, data: Value) -> Value {
+    let mut envelope = serde_json::Map::with_capacity(2);
+    envelope.insert("type".to_owned(), Value::String(event_type.to_owned()));
+    envelope.insert("data".to_owned(), data);
+    Value::Object(envelope)
+}
+
 /// Normalizes an **intermediate** event envelope for the generated converter.
 ///
 /// The JavaScript surface is `{ "data": v }`; what
@@ -270,7 +282,7 @@ fn next_envelope(event: Value) -> Result<Value, GatewayError> {
         return Err(invalid_envelope(REMOVED_ENVELOPE));
     }
     match object.remove("data") {
-        Some(data) => Ok(serde_json::json!({ "type": "next", "data": data })),
+        Some(data) => Ok(typed_envelope("next", data)),
         None => Err(invalid_envelope(
             "emitNodejsEvent expects `{ data }`: the key is missing",
         )),
@@ -303,10 +315,10 @@ fn terminal_envelope(event: Value) -> Result<Value, GatewayError> {
         return Err(invalid_envelope(REMOVED_ENVELOPE));
     }
     if let Some(data) = object.remove("data") {
-        return Ok(serde_json::json!({ "type": "complete", "data": data }));
+        return Ok(typed_envelope("complete", data));
     }
     if let Some(error) = object.remove("error") {
-        return Ok(serde_json::json!({ "type": "error", "data": error }));
+        return Ok(typed_envelope("error", error));
     }
     Ok(serde_json::json!({ "type": "complete" }))
 }

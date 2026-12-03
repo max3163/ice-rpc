@@ -5,11 +5,11 @@
   unchanged.
 - **Scope**: the provider-side envelope of the `gateway-nodejs` addon
   ([`gateway_nodejs/src/lib.rs`](../gateway_nodejs/src/lib.rs:1))
-- **Supersedes**: [`nodejs-gateway-api-v2.md`](nodejs-gateway-api-v2.md) §3 (the
-  event envelope, replaced here). v2 §2 (argument convention), §4 (error codes),
-  §5 (lifecycle), §6 (async execution) and §7 (the JSON surface) still hold.
+- **Supersedes**: the v2 event envelope (its §3). The v2 argument convention,
+  error codes, lifecycle, async execution and JSON surface still hold; the error
+  codes are restated below because the v2 document is no longer versioned here.
 - **Breaking**: yes — a provider written against v2 must be migrated (see
-  *Migration*). The consumer surface is untouched.
+  _Migration_). The consumer surface is untouched.
 
 ## Context
 
@@ -17,15 +17,15 @@ v2 gave `resolveNodejsCall` and `emitNodejsEvent` the **same** envelope,
 `{ type, data }`, and let the caller state the event kind:
 
 ```js
-gateway.resolveNodejsCall(cid, { type: 'next', data: v });      // v2
-gateway.resolveNodejsCall(cid, { type: 'complete', data: v });  // v2
-gateway.resolveNodejsCall(cid, { type: 'error', data: e });     // v2
+gateway.resolveNodejsCall(cid, { type: "next", data: v }); // v2
+gateway.resolveNodejsCall(cid, { type: "complete", data: v }); // v2
+gateway.resolveNodejsCall(cid, { type: "error", data: e }); // v2
 ```
 
 Two defects follow from that:
 
 1. **The terminality of a call is decided by a field the caller may get wrong.**
-   `resolveNodejsCall` *closes* the call, but a caller passing `type: 'next'`
+   `resolveNodejsCall` _closes_ the call, but a caller passing `type: 'next'`
    emits a lone `Next` and no terminal event at all. The consumer reads the first
    value and then waits — for a stream it can never see end. The reference
    examples did exactly this
@@ -33,19 +33,19 @@ Two defects follow from that:
    [`provider-notification.js`](../gateway_nodejs/examples/provider-notification.js:59)),
    which is the tell that the API invited the mistake.
 2. **Two entry points with the same shape but different meanings.** `emit`
-   *always* means "one more value, the call stays open"; `resolve` *always* means
+   _always_ means "one more value, the call stays open"; `resolve` _always_ means
    "this call ends here". Their signature said neither.
 
 ## Decision
 
 The envelope no longer states the event kind: **the entry point does.**
 
-| JavaScript | Wire | Meaning |
-|---|---|---|
-| `emitNodejsEvent(cid, { data: v })` | `Next(v)` | one intermediate value, call stays open |
-| `resolveNodejsCall(cid, { data: v })` | `CompleteWith(v)` | closes with one last value, a single sample |
-| `resolveNodejsCall(cid, {})` (or `null`) | `Complete` | closes without a value |
-| `resolveNodejsCall(cid, { error: e })` | `Error(e)` | closes with a business error |
+| JavaScript                               | Wire              | Meaning                                     |
+| ---------------------------------------- | ----------------- | ------------------------------------------- |
+| `emitNodejsEvent(cid, { data: v })`      | `Next(v)`         | one intermediate value, call stays open     |
+| `resolveNodejsCall(cid, { data: v })`    | `CompleteWith(v)` | closes with one last value, a single sample |
+| `resolveNodejsCall(cid, {})` (or `null`) | `Complete`        | closes without a value                      |
+| `resolveNodejsCall(cid, { error: e })`   | `Error(e)`        | closes with a business error                |
 
 Rules:
 
@@ -73,10 +73,32 @@ the only way to close without a value.
 - [`napi_api.rs`](../ice-rpc-nodejs/src/napi_api.rs:228) and
   [`macros.rs`](../ice-rpc-nodejs/src/macros.rs:1): the doc-comments of the two
   entry points follow the same contract.
+  The normalization sits at the JavaScript boundary, so neither the generated code
 
-The normalization sits at the JavaScript boundary, so neither the generated code
 nor the HTTP gateway — which consume the same `{ "type", "data" }` internally —
+
 is affected.
+
+## Error codes
+
+Every failure rejects with a message whose prefix is one of these stable codes:
+
+| Code                | Meaning                                                                                     |
+| ------------------- | ------------------------------------------------------------------------------------------- |
+| `E_GATEWAY_STATE`   | The call is illegal for the current lifecycle phase.                                        |
+| `E_UNKNOWN_SERVICE` | The service name is absent from the provider inventory.                                     |
+| `E_UNKNOWN_METHOD`  | The service exists but the method is not part of its surface.                               |
+| `E_INVALID_ARGS`    | The arguments could not be decoded, or the JavaScript envelope is malformed.                |
+| `E_NO_PROVIDER`     | No peer is connected for the requested service.                                             |
+| `E_TRANSPORT`       | The transport failed for a reason that is not a missing peer.                               |
+| `E_TIMEOUT`         | The peer did not answer within the bridge deadline.                                         |
+| `E_ONE_WAY`         | The method is one-way and has no result.                                                    |
+| `E_BUSINESS`        | The service returned a business error, or completed without a value on a single-value call. |
+| `E_CALLBACK`        | The JavaScript dispatcher could not be reached.                                             |
+| `E_PENDING_LIMIT`   | Too many calls are already waiting for a JavaScript answer.                                 |
+| `E_DUPLICATE_CID`   | A call with the same correlation id is already in flight.                                   |
+| `E_INVALID_CID`     | The correlation id is not a hexadecimal id.                                                 |
+| `E_UNKNOWN_CID`     | No pending call matches this correlation id.                                                |
 
 ## Consequences
 
@@ -89,13 +111,13 @@ is affected.
 
 ## Migration
 
-| v2 | v3 |
-|---|---|
-| `resolveNodejsCall(cid, { type: 'next', data: v })` | `resolveNodejsCall(cid, { data: v })` |
-| `resolveNodejsCall(cid, { type: 'complete', data: v })` | `resolveNodejsCall(cid, { data: v })` |
-| `resolveNodejsCall(cid, { type: 'complete' })` | `resolveNodejsCall(cid, {})` |
-| `resolveNodejsCall(cid, { type: 'error', data: e })` | `resolveNodejsCall(cid, { error: e })` |
-| `emitNodejsEvent(cid, { type: 'next', data: v })` | `emitNodejsEvent(cid, { data: v })` |
+| v2                                                      | v3                                     |
+| ------------------------------------------------------- | -------------------------------------- |
+| `resolveNodejsCall(cid, { type: 'next', data: v })`     | `resolveNodejsCall(cid, { data: v })`  |
+| `resolveNodejsCall(cid, { type: 'complete', data: v })` | `resolveNodejsCall(cid, { data: v })`  |
+| `resolveNodejsCall(cid, { type: 'complete' })`          | `resolveNodejsCall(cid, {})`           |
+| `resolveNodejsCall(cid, { type: 'error', data: e })`    | `resolveNodejsCall(cid, { error: e })` |
+| `emitNodejsEvent(cid, { type: 'next', data: v })`       | `emitNodejsEvent(cid, { data: v })`    |
 
 Note the first two rows: in v2 a `next` and a `complete`-with-`data` were distinct
 calls; in v3 they are the same one, because a `next` sent to `resolveNodejsCall`

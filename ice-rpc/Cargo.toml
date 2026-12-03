@@ -296,6 +296,15 @@ name = "json_value_cost"
 harness = false
 required-features = ["json"]
 
+# Prices the reply envelope itself: the copying `json!` form against the helper
+# that moves the payload, and `stream_reply(..).to_string()` against the
+# `Serialize` implementation that writes without an intermediate `Value`.
+# See `benches/reply_envelope.rs`.
+[[bench]]
+name = "reply_envelope"
+harness = false
+required-features = ["json"]
+
 # ── Demo applications ───────────────────────────────────────────────
 # Hosted here so a single crate ships the library, its examples and its benches.
 # They all need the Tokio runtime facade,

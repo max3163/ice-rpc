@@ -5,7 +5,7 @@
 //! so the code is rendered as the message prefix (`"E_TIMEOUT: …"`) and that
 //! prefix is the contract: it is what JavaScript switches on and what the tests
 //! assert. The codes are listed in
-//! `docs/nodejs-gateway-api-v2.md` and must stay in sync with it.
+//! `docs/nodejs-gateway-api-v3.md` and must stay in sync with it.
 
 /// Stable failure codes exposed to JavaScript.
 ///

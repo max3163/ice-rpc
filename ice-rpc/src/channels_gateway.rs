@@ -737,7 +737,7 @@ impl ChannelsHandler {
             // The fallback method takes the raw envelope, not the service
             // arguments the dispatch could not keep.
             let primary_args = if primary_is_fallback {
-                json!(raw_envelope.clone())
+                Value::String(raw_envelope.clone())
             } else {
                 args
             };
@@ -762,7 +762,7 @@ impl ChannelsHandler {
                         let call = first_json(
                             fallback_invoker.as_ref(),
                             fallback.method(),
-                            json!(raw_envelope),
+                            Value::String(raw_envelope),
                         );
                         match race_cancel(call, token.clone()).await {
                             Some(result) => reply_unary(&client, &event, result).await,
@@ -899,7 +899,7 @@ impl ChannelsHandler {
             // The fallback method takes the raw envelope, not the service
             // arguments the dispatch could not keep.
             let primary_args = if primary_is_fallback {
-                json!(raw_envelope.clone())
+                Value::String(raw_envelope.clone())
             } else {
                 args
             };
@@ -933,7 +933,7 @@ impl ChannelsHandler {
                     let answered = forward_stream(
                         fallback_invoker.as_ref(),
                         fallback.method(),
-                        json!(raw_envelope),
+                        Value::String(raw_envelope),
                         &target,
                     )
                     .await;
@@ -1185,6 +1185,15 @@ async fn forward_stream(
     result
 }
 
+/// Builds the `next` payload `{ "ref": reference, "data": … }`, moving `data`
+/// instead of letting `json!` deep-clone the event value.
+fn next_event(reference: &str, data: Value) -> Value {
+    let mut payload = serde_json::Map::with_capacity(2);
+    payload.insert("ref".to_owned(), Value::String(reference.to_owned()));
+    payload.insert("data".to_owned(), data);
+    Value::Object(payload)
+}
+
 /// Forwards the events of one stream until its terminal event.
 async fn forward_events(
     receiver: async_channel::Receiver<JsonStreamEvent>,
@@ -1196,9 +1205,7 @@ async fn forward_events(
         let terminal = match stream_event {
             JsonStreamEvent::Next(data) => {
                 client
-                    .send_event(
-                        event.build_reply("next", &json!({ "ref": reference, "data": data })),
-                    )
+                    .send_event(event.build_reply("next", &next_event(reference, data)))
                     .await;
                 false
             }

@@ -150,6 +150,12 @@ impl<T, E> futures_lite::Stream for WireFolding<T, E> {
 /// **Async on purpose.** Awaiting the next wire event — instead of blocking on
 /// it — is what lets the other calls served on the same executor make progress
 /// while this one is silent, and what the emitter's own back-pressure needs.
+///
+/// **Always terminates the stream.** A consumer awaits a `Complete` or an
+/// `Error`; a source that goes quiet without one is reported as a bare
+/// [`RpcError::TransportError`]. A provider handler that drops its `Sender`
+/// without sending `Complete` therefore fails the call instead of leaving the
+/// remote caller waiting for a terminal that never comes.
 pub async fn observable_to_responses<T, E, S>(observable: Observable<T, E>, emitter: &mut S)
 where
     S: ResponseEmitter + ?Sized,
@@ -169,14 +175,19 @@ where
     let mut scratch = AlignedVec::<{ PAYLOAD_ALIGNMENT }>::with_capacity(REQUEST_SCRATCH_CAPACITY);
     // Pinned on the stack: `Observable` is not `Unpin`, and nothing is allocated.
     let mut stream = std::pin::pin!(WireFolding::new(observable));
+    // Whether a terminal event reached the consumer. A source that goes quiet
+    // without one must not leave the remote caller waiting.
+    let mut terminated = false;
 
     loop {
         // Yields while the source is silent so other calls of the channel can run.
         let wire = match stream.as_mut().next_wire().await {
             Some(wire) => wire,
-            // The source is exhausted, or closed abruptly.
-            None => return,
+            // The source is exhausted. Whether that is a clean end is decided by
+            // `terminated`: the code after the loop synthesizes a missing terminal.
+            None => break,
         };
+        terminated |= wire.is_terminal();
         // The buffer is emptied and reused across samples; `AlignedVec` moves
         // without copying the encoded bytes.
         scratch.clear();
@@ -203,6 +214,19 @@ where
                 log::error!("[bridge] response serialization failed: {e:?}");
                 return;
             }
+        }
+    }
+
+    // The producer ended without a terminal: report it as a technical error so
+    // the remote consumer receives an error instead of waiting for a `Complete`
+    // that will never come. The buffer is reused, like in the loop above.
+    if !terminated {
+        let error = RpcError::TransportError("stream closed before completion".to_string());
+        scratch.clear();
+        let encoded: Result<AlignedVec<{ PAYLOAD_ALIGNMENT }>, rkyv::rancor::Error> =
+            to_bytes_in(&error, scratch);
+        if let Ok(bytes) = encoded {
+            emitter.emit(EventKind::RpcError, &bytes);
         }
     }
 }
@@ -562,6 +586,22 @@ mod tests {
         let error = rkyv::from_bytes::<RpcError, rkyv::rancor::Error>(&samples[0].1)
             .expect("a technical error carries a bare RpcError");
         assert_eq!(error, RpcError::Timeout);
+    }
+
+    /// A source that goes quiet without a terminal must not leave the caller
+    /// waiting: the bridge synthesizes the missing terminal as a bare `RpcError`.
+    #[test]
+    fn a_source_that_ends_without_a_terminal_is_reported_as_a_transport_error() {
+        // A single value, then exhaustion: the `Sender` was dropped with no
+        // `Complete`, exactly what a buggy provider stream looks like.
+        let samples = encode(Observable::from_events([Event::Next(1)]));
+        assert_eq!(samples.len(), 2, "the value plus the synthesized terminal");
+        assert_eq!(samples[0].0, EventKind::Next);
+        assert_eq!(samples[1].0, EventKind::RpcError);
+
+        let error = rkyv::from_bytes::<RpcError, rkyv::rancor::Error>(&samples[1].1)
+            .expect("the synthesized terminal is a bare RpcError");
+        assert!(matches!(error, RpcError::TransportError(_)), "{error:?}");
     }
 
     #[test]

@@ -155,7 +155,9 @@ impl<T, E> futures_lite::Stream for WireFolding<T, E> {
 /// `Error`; a source that goes quiet without one is reported as a bare
 /// [`RpcError::TransportError`]. A provider handler that drops its `Sender`
 /// without sending `Complete` therefore fails the call instead of leaving the
-/// remote caller waiting for a terminal that never comes.
+/// remote caller waiting for a terminal that never comes. This is defense in
+/// depth: an `Observable` already materializes that terminal at the source, so
+/// the fallback here only covers a malformed inline stream.
 pub async fn observable_to_responses<T, E, S>(observable: Observable<T, E>, emitter: &mut S)
 where
     S: ResponseEmitter + ?Sized,

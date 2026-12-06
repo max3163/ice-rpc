@@ -186,8 +186,9 @@ impl<T, E> Observable<T, E> {
     /// - a `Complete` is **swallowed**: the merged stream ends only when the
     ///   **last** of the two sources ends, and it emits exactly one `Complete`
     ///   of its own. A source that closes without a terminal is read as a clean
-    ///   end, the convention [`Observable::first_value`](crate::Observable::first_value)
-    ///   already follows.
+    ///   end here (the operator synthesizes its `Complete`), even though the
+    ///   terminal readers (`collect`, `last_value`, `subscribe`) report such a
+    ///   close as a `TransportError`.
     ///
     /// RxJS exposes `merge` as a creation function; here it is an inherent
     /// method like every other operator, so the left operand is the receiver.

@@ -11,6 +11,19 @@ use std::task::{Context, Poll};
 use crate::error::RpcError;
 use crate::{Event, ObservableError, Sender};
 
+/// The technical error reported when a source closes without ever delivering a
+/// terminal event. Built by every reader so the rule is stated once.
+fn unterminated_error<E>() -> ObservableError<E> {
+    ObservableError::Technical(RpcError::TransportError(
+        "stream closed before completion".to_string(),
+    ))
+}
+
+/// [`unterminated_error`] wrapped as the terminal [`Event`] a source emits.
+fn unterminated<T, E>() -> Event<T, E> {
+    Event::Error(unterminated_error())
+}
+
 /// Action run when the transport stream of a call is dropped, told whether the
 /// stream had delivered a terminal event.
 ///
@@ -66,8 +79,9 @@ pin_project_lite::pin_project! {
     pub struct Observable<T, E> {
         #[pin]
         inner: StreamInner<T, E>,
-        // Set once a terminal was delivered, so a later channel close reads as a
-        // normal end (`None`) instead of an abrupt one.
+        // Set once a terminal was delivered. A `Channel` that closes while this is
+        // still `false` is an abrupt close: `next`/`recv` materialize a terminal
+        // `Error`, and the terminal readers treat a bare `None` as that same error.
         terminated: bool,
     }
 
@@ -157,8 +171,9 @@ impl<T, E> Observable<T, E> {
 
     /// Receives the next user-facing event — the full [`Event`] vocabulary.
     ///
-    /// `Err(RecvError)` means the source closed: a normal end if a terminal event
-    /// was already delivered, an abrupt close otherwise.
+    /// A `Channel` source that closes without a terminal is reported once as
+    /// `Ok(Event::Error(Technical(...)))`. `Err(RecvError)` then only means an
+    /// `Inline` or `Pipeline` source is exhausted, after its terminal.
     ///
     /// Takes `&mut self` because an inline observable drains its queue without
     /// interior mutability.
@@ -181,10 +196,17 @@ impl<T, E> Observable<T, E> {
             }
         };
 
-        if let Ok(delivered) = &event
-            && delivered.is_terminal()
-        {
-            self.terminated = true;
+        match &event {
+            Ok(delivered) if delivered.is_terminal() => {
+                self.terminated = true;
+            }
+            // A real producer closed without a terminal: materialize the terminal
+            // once, so an abrupt end never reads as a clean `None`.
+            Err(_) if !self.terminated && matches!(&self.inner, StreamInner::Channel { .. }) => {
+                self.terminated = true;
+                return Ok(unterminated());
+            }
+            _ => {}
         }
         event
     }
@@ -216,8 +238,13 @@ impl<T, E> Observable<T, E> {
 
     /// Awaits the first emitted value of the observable.
     ///
-    /// `Next(v)` → `Ok(v)`, `Error(e)` → `Err(e)`,
-    /// `Complete`/closed → `Err(ObservableError::Empty)`.
+    /// `Next(v)` → `Ok(v)`, `Error(e)` → `Err(e)`, `Complete` →
+    /// `Err(ObservableError::Empty)`, and a close before any value →
+    /// `Err(ObservableError::Technical(...))`.
+    ///
+    /// Returns at the first value: a close *after* it is not observed, which is
+    /// the Rx `first` semantics and the one explicit exception to the terminal
+    /// rule.
     ///
     /// Delegates to [`first_event`], the canonical terminal implementation.
     pub async fn first_value(self) -> Result<T, ObservableError<E>> {
@@ -226,8 +253,9 @@ impl<T, E> Observable<T, E> {
 
     /// Awaits the **last** emitted value of the observable.
     ///
-    /// `Next(v)`… `Complete` → `Ok(last)`, `Error(e)` → `Err(e)`, and
-    /// `Err(ObservableError::Empty)` when the stream carries no value at all.
+    /// `Next(v)`… `Complete` → `Ok(last)`, `Error(e)` → `Err(e)`,
+    /// `Err(ObservableError::Empty)` when the stream ends carrying no value, and
+    /// `Err(ObservableError::Technical(...))` on a close without a terminal.
     ///
     /// Drains the stream instead of buffering it: one slot is held, not one
     /// value per event, so a long response costs the same as a short one. The
@@ -247,9 +275,9 @@ impl<T, E> Observable<T, E> {
 
     /// Collects every emitted value into a `Vec`.
     ///
-    /// The observable is consumed until `Complete` (or until it is closed). On a
-    /// terminal `Error` the collected values are discarded and the error is
-    /// returned.
+    /// The observable is consumed until `Complete`. On a terminal `Error`, or on a
+    /// close without a terminal (`ObservableError::Technical`), the collected
+    /// values are discarded and the error is returned.
     ///
     /// Delegates to [`collect_values`], the canonical terminal implementation.
     pub async fn collect(self) -> Result<Vec<T>, ObservableError<E>> {
@@ -301,10 +329,17 @@ impl<T, E> Observable<T, E> {
             }
         };
 
-        if let Ok(delivered) = &event
-            && delivered.is_terminal()
-        {
-            self.terminated = true;
+        match &event {
+            Ok(delivered) if delivered.is_terminal() => {
+                self.terminated = true;
+            }
+            // A real producer closed without a terminal: materialize the terminal
+            // once, so an abrupt end never reads as a clean `None`.
+            Err(_) if !self.terminated && matches!(&self.inner, StreamInner::Channel { .. }) => {
+                self.terminated = true;
+                return Ok(unterminated());
+            }
+            _ => {}
         }
         event
     }
@@ -418,7 +453,10 @@ where
     {
         Some(Event::Next(v)) => Ok(v),
         Some(Event::Error(e)) => Err(e),
-        Some(Event::Complete) | None => Err(ObservableError::Empty),
+        Some(Event::Complete) => Err(ObservableError::Empty),
+        // A source that closes before any value is a failure, not an empty stream:
+        // an empty stream is `Complete` with no value.
+        None => Err(unterminated_error()),
     }
 }
 
@@ -447,15 +485,18 @@ where
             // discards what it gathered.
             Some(Event::Error(e)) => return Err(e),
             // `Empty` means "ended carrying nothing", symmetric with `first_event`.
-            Some(Event::Complete) | None => return last.ok_or(ObservableError::Empty),
+            Some(Event::Complete) => return last.ok_or(ObservableError::Empty),
+            // A close without a terminal is a failure, never a silent success.
+            None => return Err(unterminated_error()),
         }
     }
 }
 
 /// Collects every value of any stream of [`Event`].
 ///
-/// The stream is drained until `Complete` (or until it is closed). On a terminal
-/// `Error` the collected values are discarded and the error is returned.
+/// The stream is drained until `Complete`. On a terminal `Error`, or on a close
+/// without a terminal (`ObservableError::Technical`), the collected values are
+/// discarded and the error is returned.
 ///
 /// This is the **single** implementation behind [`Observable::collect`].
 ///
@@ -477,8 +518,9 @@ where
             Event::Error(e) => return Err(e),
         }
     }
-    // Source closed without a terminal event: return what was collected.
-    Ok(values)
+    // A source that ends without a terminal is a failure, not an empty success:
+    // the gathered values are discarded, exactly like a terminal `Error`.
+    Err(unterminated_error())
 }
 
 impl<T, E> futures_lite::Stream for Observable<T, E> {
@@ -499,6 +541,10 @@ impl<T, E> futures_lite::Stream for Observable<T, E> {
 
         // Keep `terminated` in sync for callers that poll the stream directly
         // (operators and the `Subject` relay) before they fall back to `recv`.
+        // A bare `None` from the stream is not a clean end: the terminal readers
+        // (`collect`, `last_value`, `first_value`, `subscribe`) turn it into a
+        // `TransportError`, and the operator layer only uses it to end control
+        // flows (notifiers, projections).
         if let Poll::Ready(Some(event)) = &polled
             && event.is_terminal()
         {
@@ -701,10 +747,11 @@ mod tests {
         assert_eq!(last.expect("the stream ends with a value"), 2);
     }
 
-    /// A source that closes without a terminal is read like a `Complete`, which
-    /// is the answer `first_event` gives: the two terminals stay symmetric.
+    /// A source that closes without a terminal is a technical error, not a
+    /// silent success: returning the last value would report a failed stream as
+    /// a successful one.
     #[test]
-    fn last_value_treats_an_abrupt_close_like_a_completion() {
+    fn last_value_turns_an_abrupt_close_into_a_technical_error() {
         let (tx, rx) = unbounded_channel::<i32, String>();
 
         tx.try_send_event(Event::Next(7)).expect("unbounded");
@@ -712,7 +759,26 @@ mod tests {
 
         let last = crate::rt::block_on(rx.last_value());
 
-        assert_eq!(last.expect("the value read before the close is kept"), 7);
+        assert!(matches!(
+            last,
+            Err(ObservableError::Technical(RpcError::TransportError(_)))
+        ));
+    }
+
+    /// The blocking collector applies the same rule: an abrupt close is a
+    /// failure, never `Ok` with what was gathered so far.
+    #[test]
+    fn collect_blocking_turns_an_abrupt_close_into_a_technical_error() {
+        let (tx, rx) = unbounded_channel::<i32, String>();
+        tx.try_send_event(Event::Next(1)).expect("unbounded");
+        drop(tx);
+
+        let collected = rx.collect_blocking();
+
+        assert!(matches!(
+            collected,
+            Err(ObservableError::Technical(RpcError::TransportError(_)))
+        ));
     }
 
     /// The channel source is the RPC response path: the blocking read must use

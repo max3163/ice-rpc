@@ -222,7 +222,7 @@ fn from_technical_error_emits_single_terminal_error() {
 }
 
 #[test]
-fn channel_close_without_terminal_is_reported_as_closed() {
+fn inline_exhaustion_is_still_reported_as_closed() {
     let mut stream = Observable::<i32, String>::from_events([Event::Next(1)]);
     assert_eq!(pollster::block_on(stream.recv()).unwrap(), Event::Next(1));
     assert!(pollster::block_on(stream.recv()).is_err());
@@ -469,9 +469,13 @@ fn terminal_collect_surfaces_agree_on_every_outcome() {
         native_collect(vec![Event::Next(1), Event::Next(2), Event::Complete]).unwrap(),
         vec![1, 2]
     );
+    // An abrupt close is a failure: the gathered value is discarded, exactly like
+    // a terminal error, on both the native and the pipelined surface.
     assert!(matches!(
         pipeline_collect(vec![Event::Next(1)]),
-        Ok(values) if values == vec![1]
+        Err(ObservableError::Technical(crate::RpcError::TransportError(
+            _
+        )))
     ));
 }
 

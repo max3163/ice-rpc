@@ -195,8 +195,16 @@ where
         match outcome {
             Push::Cancelled => return,
             Push::Event(Some(Event::Next(v))) => observer.next(v),
-            Push::Event(Some(Event::Complete)) | Push::Event(None) => {
+            Push::Event(Some(Event::Complete)) => {
                 observer.complete();
+                return;
+            }
+            // A source that closes without a terminal is a failure, not a
+            // completion: the observer must not mistake it for success.
+            Push::Event(None) => {
+                observer.error(crate::ObservableError::Technical(
+                    crate::RpcError::TransportError("stream closed before completion".to_string()),
+                ));
                 return;
             }
             Push::Event(Some(Event::Error(e))) => {
@@ -283,6 +291,31 @@ mod tests {
         assert!(matches!(
             got.lock().unwrap().as_ref(),
             Some(ObservableError::Business(e)) if e == "boom"
+        ));
+    }
+
+    #[test]
+    fn subscription_reports_an_abrupt_close_as_error() {
+        let got: Arc<Mutex<Option<ObservableError<String>>>> = Arc::new(Mutex::new(None));
+        let got_c = got.clone();
+
+        // A value, then the `Sender` is dropped with no `Complete`.
+        let (tx, rx) = crate::channel::<i32, String>(4);
+        tx.try_send_next(1).expect("the channel has room");
+        drop(tx);
+
+        let _sub = rx.subscribe_all(
+            |_v| {},
+            move |e: ObservableError<String>| *got_c.lock().unwrap() = Some(e),
+            || {},
+        );
+
+        assert!(wait_for(|| got.lock().unwrap().is_some()));
+        assert!(matches!(
+            got.lock().unwrap().as_ref(),
+            Some(ObservableError::Technical(crate::RpcError::TransportError(
+                _
+            )))
         ));
     }
 

@@ -40,7 +40,7 @@ pub use bridge::{
 pub use bridge::{reject_json_dispatch, reject_json_request, reject_json_response};
 pub use client::{
     native_call, outgoing_trace, outgoing_trace_with, send_one_way, serialize_and_call,
-    serialize_and_send_one_way,
+    serialize_and_call_async, serialize_and_send_one_way,
 };
 #[cfg(feature = "json")]
 pub use json_host::{

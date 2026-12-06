@@ -305,9 +305,14 @@ pub struct ProxyMethodGenInput<'a> {
     pub no_tracing: bool,
 }
 
-/// The synchronous IPC call of one method, shared by the delegating method and
-/// its blocking twin.
-fn gen_call_expr(input: &ProxyMethodGenInput<'_>) -> TokenStream {
+/// The IPC call of one method, shared by the delegating method and its blocking
+/// twin.
+///
+/// `awaits` selects the entry point: the async caller uses the one that offloads
+/// the provider wait instead of parking an executor thread for a deadline, while
+/// the blocking twin keeps the synchronous call — waiting on its own thread is the
+/// whole contract there.
+fn gen_call_expr(input: &ProxyMethodGenInput<'_>, awaits: bool) -> TokenStream {
     let ProxyMethodGenInput {
         method,
         req_enum_name,
@@ -322,16 +327,31 @@ fn gen_call_expr(input: &ProxyMethodGenInput<'_>) -> TokenStream {
     // The id comes from the model: the reader of this module never hashes a name.
     let method_id = method.method_id;
 
-    quote! {
-        {
-            let req_val = #req_enum_name::#var_name { #(#arg_names),* };
+    let publish = if awaits {
+        quote! {
+            ice_rpc::codegen::serialize_and_call_async::<#ok_type, #err_type, _>(
+                #group,
+                #service_ref,
+                #method_id,
+                req_val,
+            )
+            .await
+        }
+    } else {
+        quote! {
             ice_rpc::codegen::serialize_and_call::<#ok_type, #err_type, _>(
                 #group,
                 #service_ref,
                 #method_id,
                 &req_val,
             )
-            .unwrap_or_else(ice_rpc::Observable::from_technical_error)
+        }
+    };
+
+    quote! {
+        {
+            let req_val = #req_enum_name::#var_name { #(#arg_names),* };
+            #publish.unwrap_or_else(ice_rpc::Observable::from_technical_error)
         }
     }
 }
@@ -382,7 +402,7 @@ pub fn gen_proxy_method(input: &ProxyMethodGenInput<'_>) -> TokenStream {
         quote! {}
     };
 
-    let call = gen_call_expr(input);
+    let call = gen_call_expr(input, true);
 
     quote! {
         async fn #fn_name(&self, #(#arg_names: #arg_types),*) -> #output_type {
@@ -453,7 +473,7 @@ pub fn gen_proxy_blocking_method(input: &ProxyMethodGenInput<'_>) -> TokenStream
         quote! {}
     };
 
-    let call = gen_call_expr(input);
+    let call = gen_call_expr(input, false);
 
     quote! {
         #[doc = #blocking_doc]

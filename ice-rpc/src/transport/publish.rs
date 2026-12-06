@@ -5,6 +5,16 @@
 //! never wait past a deadline, and honour a shutdown request while waiting. Those
 //! rules live here once, so the provider side no longer has to reach into the
 //! consumer module for the primitive it publishes with.
+//!
+//! # No wait inside a poll
+//!
+//! A request waits for its provider and a response for its consumer, both with a
+//! retry loop that sleeps between attempts. That wait may not happen inside a
+//! future's `poll`: it would hold the executor thread for the whole deadline. The
+//! loop is therefore reachable two ways — [`publish_until_delivered`] for a caller
+//! that owns its thread anyway, and [`publish_until_deadline`] for the async call
+//! path, which makes one inline attempt ([`first_attempt`]) and only then offloads
+//! what is left of the budget. Neither entry point sleeps on the thread that polls.
 
 use std::time::{Duration, Instant};
 
@@ -47,9 +57,79 @@ pub(super) fn publish_until_delivered(
     )
 }
 
-/// Retry loop behind [`publish_until_delivered`], with an injectable shutdown
-/// probe so a unit test does not observe the process-wide token cancelled by
-/// another test.
+/// The same loop, with a **deadline** instead of a fresh timeout.
+///
+/// Used by a caller that already made one attempt inline (`first_attempt`, on the
+/// async call path): the budget starts when the call starts, so the offloaded
+/// wait spends what is left of it rather than restarting the clock.
+pub(super) fn publish_until_deadline(
+    publisher: &IoxPublisher,
+    service: &IoxPubSub,
+    header: RpcHeader,
+    payload: &[u8],
+    deadline: Instant,
+) -> Result<(), RpcError> {
+    publish_until_deadline_with(
+        publisher,
+        service,
+        header,
+        payload,
+        deadline,
+        shutdown_requested,
+    )
+}
+
+/// What a caller learns from the single attempt it makes before deciding to wait.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FirstAttempt {
+    /// At least one subscriber received the sample: there is nothing to wait for.
+    Delivered,
+    /// No subscriber yet, a full buffer, or every loan slot in flight — only a
+    /// wait can change the outcome.
+    Retry,
+}
+
+/// Makes **one** publication attempt, mirroring the first iteration of the loop.
+///
+/// This is what keeps the async path on the hot path: a delivered sample costs one
+/// attempt and no thread hop, and only a `Retry` sends the caller to the offloaded
+/// wait. It checks shutdown first, and returns the same errors the loop would.
+pub(super) fn first_attempt(
+    publisher: &IoxPublisher,
+    service: &IoxPubSub,
+    header: RpcHeader,
+    payload: &[u8],
+) -> Result<FirstAttempt, RpcError> {
+    first_attempt_with(publisher, service, header, payload, shutdown_requested)
+}
+
+/// Testable form of [`first_attempt`], with an injectable shutdown probe.
+fn first_attempt_with(
+    publisher: &IoxPublisher,
+    service: &IoxPubSub,
+    header: RpcHeader,
+    payload: &[u8],
+    is_shutdown: impl Fn() -> bool,
+) -> Result<FirstAttempt, RpcError> {
+    if is_shutdown() {
+        return Err(RpcError::Cancelled);
+    }
+    if service.dynamic_config().number_of_subscribers() == 0 {
+        return Ok(FirstAttempt::Retry);
+    }
+    match try_publish_attempt(publisher, header, payload)? {
+        PublishAttempt::Delivered(true) => Ok(FirstAttempt::Delivered),
+        // A full buffer and a loan limit are both what the loop retries; each
+        // ends in its own error once the deadline passes.
+        PublishAttempt::Delivered(false) | PublishAttempt::LoanLimitReached => {
+            Ok(FirstAttempt::Retry)
+        }
+    }
+}
+
+/// Testable form of [`publish_until_delivered`]: a timeout, with an injectable
+/// shutdown probe so a unit test does not observe the process-wide token
+/// cancelled by another test.
 fn publish_until_delivered_with(
     publisher: &IoxPublisher,
     service: &IoxPubSub,
@@ -58,7 +138,25 @@ fn publish_until_delivered_with(
     timeout: Duration,
     is_shutdown: impl Fn() -> bool,
 ) -> Result<(), RpcError> {
-    let deadline = Instant::now() + timeout;
+    publish_until_deadline_with(
+        publisher,
+        service,
+        header,
+        payload,
+        Instant::now() + timeout,
+        is_shutdown,
+    )
+}
+
+/// Retry loop behind both entry points.
+fn publish_until_deadline_with(
+    publisher: &IoxPublisher,
+    service: &IoxPubSub,
+    header: RpcHeader,
+    payload: &[u8],
+    deadline: Instant,
+    is_shutdown: impl Fn() -> bool,
+) -> Result<(), RpcError> {
     let mut attempts: u32 = 0;
 
     loop {

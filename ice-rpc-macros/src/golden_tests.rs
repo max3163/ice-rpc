@@ -358,15 +358,19 @@ fn the_blocking_parameter_generates_the_sync_twin_only_when_asked() {
         1,
         "the twin is generated once, on the proxy: {with}"
     );
-    // The twin reads the mode lock blocking; the Consumer arm shares the
-    // synchronous call expression with the async method.
+    // The twin reads the mode lock blocking, and its Consumer arm keeps the
+    // synchronous publication; the async method is the one that offloads the wait.
     assert!(
         with.contains("read_blocking"),
         "the proxy twin must read the mode without an await: {with}"
     );
     assert!(
-        with.contains("serialize_and_call"),
-        "the Consumer arm publishes through the synchronous call path: {with}"
+        with.contains("serialize_and_call::"),
+        "the Consumer arm of the twin must publish through the synchronous call path: {with}"
+    );
+    assert!(
+        with.contains("serialize_and_call_async::"),
+        "the async method must publish through the path that offloads the wait: {with}"
     );
 }
 

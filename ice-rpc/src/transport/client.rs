@@ -4,7 +4,7 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use iceoryx2::prelude::*;
 use rkyv::api::high::to_bytes_in;
@@ -12,7 +12,9 @@ use rkyv::util::AlignedVec;
 
 use super::notify::Coalescer;
 use super::open::{OpenMode, open_event_service, open_service, retry_open};
-use super::publish::{publish_one_way, publish_until_delivered, try_publish};
+use super::publish::{
+    FirstAttempt, first_attempt, publish_one_way, publish_until_deadline, try_publish,
+};
 use super::{
     Direction, IoxEvent, IoxListener, IoxNotifier, IoxPubSub, IoxPublisher, IoxSubscriber,
     OPEN_RETRY_ATTEMPTS, PAYLOAD_ALIGNMENT, PROVIDER_WAIT_DEFAULT, REQUEST_NOTIFY_SUFFIX,
@@ -345,24 +347,94 @@ pub fn outgoing_trace() -> TraceContext {
     }
 }
 
-/// Sends `payload` as the call of `method_id` on `service`, and returns the
-/// streamed responses as an [`Observable`].
+/// A call whose response handler is registered and whose header is built, but
+/// that has **not** been published yet.
 ///
-/// `service` carries both the id and the interface version, so the version
-/// cannot be dropped between the caller and the frame: it reaches
-/// [`RpcHeader::request`] from the same value the provider registered.
-/// `method_id` is [`crate::types::method_id_of`] of the method name, computed by
-/// the generated caller as a constant.
+/// Splitting the call here is what lets the blocking path and the async one share
+/// the registration: the blocking one publishes inline, the async one makes one
+/// inline attempt and offloads only what that attempt could not deliver.
+struct PendingCall<T, E> {
+    /// Ports of the channel the call travels on.
+    ports: Arc<ConsumerPorts>,
+    /// Header of the request, kept for the response correlation and the Cancel.
+    header: RpcHeader,
+    /// When the provider wait gives up, counted from the start of the call.
+    deadline: Instant,
+    /// Stream the caller receives once the request is out.
+    stream: Option<Observable<T, E>>,
+    /// Whether `Drop` still has to release the response handler.
+    ///
+    /// Every path that ends the call clears it, so the release happens exactly
+    /// once. It exists for the future dropped while it waits — a timeout around the
+    /// call, a cancelled task: without it the entry would stay in the handler table
+    /// for the life of the process, since nothing else knows that correlation id.
+    armed: bool,
+}
+
+impl<T, E> Drop for PendingCall<T, E> {
+    fn drop(&mut self) {
+        if self.armed {
+            release_handler(&self.ports, &self.header.correlation_id);
+        }
+    }
+}
+
+/// A registered call and, when the inline attempt has to be retried, its request
+/// as an owned buffer.
 ///
-/// Dropping the returned stream while the call is in flight **cancels the call
-/// remotely**: the provider abandons it, so the work it was doing for a caller
-/// that stopped listening does not keep running.
-pub fn native_call<T, E>(
+/// The alias names the reason the copy exists: a thread-local scratch cannot cross
+/// an `await`, so the slow path hands the encoded request over by value.
+type AttemptedCall<T, E> = (PendingCall<T, E>, Option<Vec<u8>>);
+
+impl<T, E> PendingCall<T, E> {
+    /// Removes the response handler: this call will never be answered.
+    fn release(&mut self) {
+        if self.armed {
+            self.armed = false;
+            release_handler(&self.ports, &self.header.correlation_id);
+        }
+    }
+
+    /// Ends a call whose publication failed.
+    fn abandon(mut self, error: RpcError) -> Result<Observable<T, E>, RpcError> {
+        self.release();
+        Err(error)
+    }
+
+    /// Wakes the provider and wraps the stream with the remote-cancel cleanup.
+    fn complete(mut self) -> Result<Observable<T, E>, RpcError> {
+        // The stream owns the release from here on: it happens on its terminal
+        // event, or when the caller drops it — which is also the cancellation point.
+        self.armed = false;
+        let Some(stream) = self.stream.take() else {
+            return Err(RpcError::Internal("call completed twice".into()));
+        };
+        let ports = Arc::clone(&self.ports);
+        let header = self.header;
+        if ports.last_request_notify.should_notify() {
+            let _ = ports
+                .request_notifier
+                .notify_with_custom_event_id(EventId::new(0));
+        }
+        Ok(stream.with_cleanup(move |terminated| {
+            // This drop is the last owner of the call.
+            let in_flight = release_handler(&ports, &header.correlation_id);
+            if !terminated && in_flight {
+                publish_cancel(&ports, &header);
+            }
+        }))
+    }
+}
+
+/// Registers the response handler of one call and builds its header.
+///
+/// The provider-wait deadline starts here, once, so an async caller that offloads
+/// its wait spends the same total budget a blocking caller would.
+fn register_call<T, E>(
     channel: &str,
     service: ServiceRef,
     method_id: impl MethodId,
-    payload: &[u8],
-) -> Result<Observable<T, E>, RpcError>
+) -> Result<PendingCall<T, E>, RpcError>
 where
     T: Send + 'static,
     E: Send + 'static,
@@ -375,6 +447,7 @@ where
         rkyv::bytecheck::CheckBytes<rkyv::api::high::HighValidator<'a, rkyv::rancor::Error>>,
 {
     let ports = consumer_ports(channel)?;
+    let deadline = Instant::now() + provider_wait_timeout();
 
     // A call from a provider handler continues its trace, elsewhere the collector
     // supplies it, and failing that it starts one; the value is copied immediately
@@ -427,32 +500,59 @@ where
     });
     lock(&ports.handlers).insert(cid, handler);
 
-    if let Err(e) = publish_until_delivered(
-        &ports.publisher,
-        &ports.request_service,
+    Ok(PendingCall {
+        ports,
         header,
-        payload,
-        provider_wait_timeout(),
-    ) {
-        release_handler(&ports, &cid);
-        return Err(e);
-    }
-    if ports.last_request_notify.should_notify() {
-        let _ = ports
-            .request_notifier
-            .notify_with_custom_event_id(EventId::new(0));
-    }
+        deadline,
+        stream: Some(rx),
+        armed: true,
+    })
+}
 
-    // Dropping the stream releases the handler and is the cancellation point:
-    // only a call with no terminal event that is still in flight is abandoned.
-    let cleanup_ports = Arc::clone(&ports);
-    Ok(rx.with_cleanup(move |terminated| {
-        // This drop is the last owner of the call.
-        let in_flight = release_handler(&cleanup_ports, &cid);
-        if !terminated && in_flight {
-            publish_cancel(&cleanup_ports, &header);
-        }
-    }))
+/// Sends `payload` as the call of `method_id` on `service`, and returns the
+/// streamed responses as an [`Observable`].
+///
+/// `service` carries both the id and the interface version, so the version
+/// cannot be dropped between the caller and the frame: it reaches
+/// [`RpcHeader::request`] from the same value the provider registered.
+/// `method_id` is [`crate::types::method_id_of`] of the method name, computed by
+/// the generated caller as a constant.
+///
+/// Dropping the returned stream while the call is in flight **cancels the call
+/// remotely**: the provider abandons it, so the work it was doing for a caller
+/// that stopped listening does not keep running.
+///
+/// This is the **blocking** entry point: it waits for the provider on the calling
+/// thread. A future must use [`serialize_and_call_async`] instead, which offloads
+/// that wait.
+pub fn native_call<T, E>(
+    channel: &str,
+    service: ServiceRef,
+    method_id: impl MethodId,
+    payload: &[u8],
+) -> Result<Observable<T, E>, RpcError>
+where
+    T: Send + 'static,
+    E: Send + 'static,
+    WireEvent<T, E>: rkyv::Archive,
+    <WireEvent<T, E> as rkyv::Archive>::Archived: rkyv::Deserialize<
+            WireEvent<T, E>,
+            rkyv::rancor::Strategy<rkyv::de::Pool, rkyv::rancor::Error>,
+        >,
+    for<'a> <WireEvent<T, E> as rkyv::Archive>::Archived:
+        rkyv::bytecheck::CheckBytes<rkyv::api::high::HighValidator<'a, rkyv::rancor::Error>>,
+{
+    let pending = register_call::<T, E>(channel, service, method_id)?;
+    match publish_until_deadline(
+        &pending.ports.publisher,
+        &pending.ports.request_service,
+        pending.header,
+        payload,
+        pending.deadline,
+    ) {
+        Ok(()) => pending.complete(),
+        Err(error) => pending.abandon(error),
+    }
 }
 
 /// Sends `payload` as a **one-way** call of `method_id` on `service`.
@@ -580,6 +680,158 @@ where
         // The buffer goes back whether the call started or not.
         cell.set(Some(bytes));
         call
+    })
+}
+
+/// The async twin of [`serialize_and_call`]: same thread-local buffer, same error
+/// mapping, but a provider wait never blocks the thread that polls.
+///
+/// The first delivery attempt happens inline, with the scratch still held: a call
+/// that is delivered there costs exactly what it always did — no allocation, no
+/// thread hop. Only a call that cannot be delivered copies its request out of the
+/// scratch and spends the rest of its budget on a blocking thread, because a
+/// thread-local buffer cannot cross an `await`: the generated method returns a
+/// `Send` future, and holding the `Cell` across a suspension point would break it.
+pub async fn serialize_and_call_async<T, E, V>(
+    channel: &str,
+    service: ServiceRef,
+    method_id: impl MethodId,
+    request: V,
+) -> Result<Observable<T, E>, RpcError>
+where
+    T: Send + 'static,
+    E: Send + 'static,
+    V: Send + 'static,
+    WireEvent<T, E>: rkyv::Archive,
+    <WireEvent<T, E> as rkyv::Archive>::Archived: rkyv::Deserialize<
+            WireEvent<T, E>,
+            rkyv::rancor::Strategy<rkyv::de::Pool, rkyv::rancor::Error>,
+        >,
+    for<'a> <WireEvent<T, E> as rkyv::Archive>::Archived:
+        rkyv::bytecheck::CheckBytes<rkyv::api::high::HighValidator<'a, rkyv::rancor::Error>>,
+    for<'a> V: rkyv::Serialize<
+            rkyv::rancor::Strategy<
+                rkyv::ser::Serializer<
+                    rkyv::util::AlignedVec,
+                    rkyv::ser::allocator::ArenaHandle<'a>,
+                    rkyv::ser::sharing::Share,
+                >,
+                rkyv::rancor::Error,
+            >,
+        >,
+{
+    // Everything that needs the scratch completes before the first suspension
+    // point, so the future never holds the thread-local buffer.
+    let prepared: Result<AttemptedCall<T, E>, RpcError> =
+        REQUEST_SCRATCH.with(|cell| -> Result<AttemptedCall<T, E>, RpcError> {
+            let mut buffer = cell.take().unwrap_or_else(|| {
+                AlignedVec::<{ PAYLOAD_ALIGNMENT }>::with_capacity(REQUEST_SCRATCH_CAPACITY)
+            });
+            buffer.clear();
+
+            let encoded: Result<AlignedVec<{ PAYLOAD_ALIGNMENT }>, rkyv::rancor::Error> =
+                to_bytes_in(&request, buffer);
+            let bytes = match encoded {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    log::error!("[ice-rpc] request serialization failed: {e:?}");
+                    return Err(RpcError::SerializationError);
+                }
+            };
+
+            let attempt = register_and_attempt::<T, E>(channel, service, method_id, &bytes);
+            // The buffer goes back whether the call started or not.
+            cell.set(Some(bytes));
+            attempt
+        });
+    let (pending, retry_payload) = prepared?;
+    // The request value has no use past this point; do not carry it into the wait.
+    drop(request);
+
+    match retry_payload {
+        // Delivered on the first attempt: the hot path, unchanged.
+        None => pending.complete(),
+        Some(payload) => {
+            let ports = Arc::clone(&pending.ports);
+            let header = pending.header;
+            let deadline = pending.deadline;
+            match wait_for_delivery(ports, header, payload, deadline).await {
+                Ok(()) => pending.complete(),
+                Err(error) => pending.abandon(error),
+            }
+        }
+    }
+}
+
+/// Registers the call and makes the one inline attempt.
+///
+/// Returns the encoded request as an owned buffer only when that attempt has to be
+/// retried: the copy is the price of leaving the thread-local scratch behind, and
+/// it is paid on the slow path alone.
+fn register_and_attempt<T, E>(
+    channel: &str,
+    service: ServiceRef,
+    method_id: impl MethodId,
+    payload: &[u8],
+) -> Result<AttemptedCall<T, E>, RpcError>
+where
+    T: Send + 'static,
+    E: Send + 'static,
+    WireEvent<T, E>: rkyv::Archive,
+    <WireEvent<T, E> as rkyv::Archive>::Archived: rkyv::Deserialize<
+            WireEvent<T, E>,
+            rkyv::rancor::Strategy<rkyv::de::Pool, rkyv::rancor::Error>,
+        >,
+    for<'a> <WireEvent<T, E> as rkyv::Archive>::Archived:
+        rkyv::bytecheck::CheckBytes<rkyv::api::high::HighValidator<'a, rkyv::rancor::Error>>,
+{
+    let mut pending = register_call::<T, E>(channel, service, method_id)?;
+    match first_attempt(
+        &pending.ports.publisher,
+        &pending.ports.request_service,
+        pending.header,
+        payload,
+    ) {
+        Ok(FirstAttempt::Delivered) => Ok((pending, None)),
+        Ok(FirstAttempt::Retry) => Ok((pending, Some(payload.to_vec()))),
+        Err(error) => {
+            pending.release();
+            Err(error)
+        }
+    }
+}
+
+/// Spends what is left of the provider-wait budget on a blocking thread.
+///
+/// The wait is a retry loop that sleeps between attempts, so it cannot run on the
+/// thread that polls: a future must never park an executor worker for a deadline.
+/// The thread exists only when the inline attempt could not deliver, and it ends at
+/// the deadline or on a shutdown request, exactly like the inline loop.
+async fn wait_for_delivery(
+    ports: Arc<ConsumerPorts>,
+    header: RpcHeader,
+    payload: Vec<u8>,
+    deadline: Instant,
+) -> Result<(), RpcError> {
+    let (result_tx, result_rx) = crate::rt::oneshot::channel::<Result<(), RpcError>>();
+    let _thread = crate::rt::spawn_blocking(move || {
+        let published = publish_until_deadline(
+            &ports.publisher,
+            &ports.request_service,
+            header,
+            &payload,
+            deadline,
+        );
+        // The receiver is gone when the caller dropped the future: the sample is
+        // already on the bus, so there is nothing left to report.
+        let _ = result_tx.send(published);
+    });
+    // A panicking thread drops the sender without a result: report a transport
+    // failure instead of hanging the call forever.
+    result_rx.await.unwrap_or_else(|_| {
+        Err(RpcError::TransportError(
+            "the publication thread ended without a result".to_string(),
+        ))
     })
 }
 

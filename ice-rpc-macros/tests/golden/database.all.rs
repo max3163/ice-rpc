@@ -469,11 +469,12 @@ impl DatabaseApi for DatabaseApiProxy {
             }
             DatabaseApiMode::Consumer => {
                 let req_val = DatabaseApiRequest::Add { a, b };
-                ice_rpc::codegen::serialize_and_call::<
+                ice_rpc::codegen::serialize_and_call_async::<
                     i32,
                     String,
                     _,
-                >("db", <DatabaseApiProxy>::SERVICE, 993596020u32, &req_val)
+                >("db", <DatabaseApiProxy>::SERVICE, 993596020u32, req_val)
+                    .await
                     .unwrap_or_else(ice_rpc::Observable::from_technical_error)
             }
             DatabaseApiMode::ProviderJson { .. } => {
@@ -499,11 +500,12 @@ impl DatabaseApi for DatabaseApiProxy {
             }
             DatabaseApiMode::Consumer => {
                 let req_val = DatabaseApiRequest::Get { key };
-                ice_rpc::codegen::serialize_and_call::<
+                ice_rpc::codegen::serialize_and_call_async::<
                     String,
                     String,
                     _,
-                >("db", <DatabaseApiProxy>::SERVICE, 1410115415u32, &req_val)
+                >("db", <DatabaseApiProxy>::SERVICE, 1410115415u32, req_val)
+                    .await
                     .unwrap_or_else(ice_rpc::Observable::from_technical_error)
             }
             DatabaseApiMode::ProviderJson { .. } => {
@@ -532,11 +534,12 @@ impl DatabaseApi for DatabaseApiProxy {
                     key,
                     value,
                 };
-                ice_rpc::codegen::serialize_and_call::<
+                ice_rpc::codegen::serialize_and_call_async::<
                     (),
                     String,
                     _,
-                >("db", <DatabaseApiProxy>::SERVICE, 1769118190u32, &req_val)
+                >("db", <DatabaseApiProxy>::SERVICE, 1769118190u32, req_val)
+                    .await
                     .unwrap_or_else(ice_rpc::Observable::from_technical_error)
             }
             DatabaseApiMode::ProviderJson { .. } => {

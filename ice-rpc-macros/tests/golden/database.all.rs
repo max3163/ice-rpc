@@ -32,6 +32,26 @@ impl DatabaseApiProxy {
     );
 }
 #[allow(missing_docs)]
+const _: () = ::core::assert!(
+    993596020u32 == ice_rpc::codegen::method_id_of("add"),
+    "ice-rpc: the macro and ice_rpc::codegen::method_id_of disagree on the id of `add`; the two FNV-1a implementations must stay identical"
+);
+#[allow(missing_docs)]
+const _: () = ::core::assert!(
+    1410115415u32 == ice_rpc::codegen::method_id_of("get"),
+    "ice-rpc: the macro and ice_rpc::codegen::method_id_of disagree on the id of `get`; the two FNV-1a implementations must stay identical"
+);
+#[allow(missing_docs)]
+const _: () = ::core::assert!(
+    1769118190u32 == ice_rpc::codegen::method_id_of("put"),
+    "ice-rpc: the macro and ice_rpc::codegen::method_id_of disagree on the id of `put`; the two FNV-1a implementations must stay identical"
+);
+#[allow(missing_docs)]
+const _: () = ::core::assert!(
+    2691530300u32 == ice_rpc::codegen::method_id_of("notify"),
+    "ice-rpc: the macro and ice_rpc::codegen::method_id_of disagree on the id of `notify`; the two FNV-1a implementations must stay identical"
+);
+#[allow(missing_docs)]
 impl DatabaseApiProxy {
     /// Builds the native `request_response` dispatcher of this service.
     fn native_dispatcher(
@@ -44,7 +64,7 @@ impl DatabaseApiProxy {
             let service_impl = service_impl.clone();
             dispatcher
                 .method(
-                    ice_rpc::codegen::method_id_of("add"),
+                    993596020u32,
                     move |
                         header: ice_rpc::codegen::RpcHeader,
                         payload: &[u8],
@@ -81,7 +101,7 @@ impl DatabaseApiProxy {
             let service_impl = service_impl.clone();
             dispatcher
                 .method(
-                    ice_rpc::codegen::method_id_of("get"),
+                    1410115415u32,
                     move |
                         header: ice_rpc::codegen::RpcHeader,
                         payload: &[u8],
@@ -116,7 +136,7 @@ impl DatabaseApiProxy {
             let service_impl = service_impl.clone();
             dispatcher
                 .method(
-                    ice_rpc::codegen::method_id_of("put"),
+                    1769118190u32,
                     move |
                         header: ice_rpc::codegen::RpcHeader,
                         payload: &[u8],
@@ -155,7 +175,7 @@ impl DatabaseApiProxy {
             let service_impl = service_impl.clone();
             dispatcher
                 .oneway_method(
-                    ice_rpc::codegen::method_id_of("notify"),
+                    2691530300u32,
                     move |
                         header: ice_rpc::codegen::RpcHeader,
                         payload: &[u8],
@@ -317,7 +337,7 @@ impl DatabaseApiProxy {
         {
             dispatcher
                 .method(
-                    ice_rpc::codegen::method_id_of("add"),
+                    993596020u32,
                     move |
                         header: ice_rpc::codegen::RpcHeader,
                         payload: &[u8],
@@ -338,7 +358,7 @@ impl DatabaseApiProxy {
         {
             dispatcher
                 .method(
-                    ice_rpc::codegen::method_id_of("get"),
+                    1410115415u32,
                     move |
                         header: ice_rpc::codegen::RpcHeader,
                         payload: &[u8],
@@ -359,7 +379,7 @@ impl DatabaseApiProxy {
         {
             dispatcher
                 .method(
-                    ice_rpc::codegen::method_id_of("put"),
+                    1769118190u32,
                     move |
                         header: ice_rpc::codegen::RpcHeader,
                         payload: &[u8],
@@ -380,7 +400,7 @@ impl DatabaseApiProxy {
         {
             dispatcher
                 .oneway_method(
-                    ice_rpc::codegen::method_id_of("notify"),
+                    2691530300u32,
                     move |
                         header: ice_rpc::codegen::RpcHeader,
                         payload: &[u8],
@@ -418,7 +438,7 @@ impl DatabaseApiProxy {
                 ice_rpc::codegen::serialize_and_send_one_way(
                     "db",
                     <DatabaseApiProxy>::SERVICE,
-                    ice_rpc::codegen::method_id_of("notify"),
+                    2691530300u32,
                     &req_val,
                 )
             }
@@ -453,12 +473,7 @@ impl DatabaseApi for DatabaseApiProxy {
                     i32,
                     String,
                     _,
-                >(
-                        "db",
-                        <DatabaseApiProxy>::SERVICE,
-                        ice_rpc::codegen::method_id_of("add"),
-                        &req_val,
-                    )
+                >("db", <DatabaseApiProxy>::SERVICE, 993596020u32, &req_val)
                     .unwrap_or_else(ice_rpc::Observable::from_technical_error)
             }
             DatabaseApiMode::ProviderJson { .. } => {
@@ -488,12 +503,7 @@ impl DatabaseApi for DatabaseApiProxy {
                     String,
                     String,
                     _,
-                >(
-                        "db",
-                        <DatabaseApiProxy>::SERVICE,
-                        ice_rpc::codegen::method_id_of("get"),
-                        &req_val,
-                    )
+                >("db", <DatabaseApiProxy>::SERVICE, 1410115415u32, &req_val)
                     .unwrap_or_else(ice_rpc::Observable::from_technical_error)
             }
             DatabaseApiMode::ProviderJson { .. } => {
@@ -526,12 +536,7 @@ impl DatabaseApi for DatabaseApiProxy {
                     (),
                     String,
                     _,
-                >(
-                        "db",
-                        <DatabaseApiProxy>::SERVICE,
-                        ice_rpc::codegen::method_id_of("put"),
-                        &req_val,
-                    )
+                >("db", <DatabaseApiProxy>::SERVICE, 1769118190u32, &req_val)
                     .unwrap_or_else(ice_rpc::Observable::from_technical_error)
             }
             DatabaseApiMode::ProviderJson { .. } => {
@@ -557,7 +562,7 @@ impl DatabaseApi for DatabaseApiProxy {
                     ice_rpc::codegen::serialize_and_send_one_way(
                         "db",
                         <DatabaseApiProxy>::SERVICE,
-                        ice_rpc::codegen::method_id_of("notify"),
+                        2691530300u32,
                         &req_val,
                     )
                 };
@@ -1064,16 +1069,16 @@ impl ice_rpc::monitor::ServiceDecoder for DatabaseApiDecoder {
         }
     }
     fn method_name(&self, method_id: u32) -> ::std::option::Option<&'static str> {
-        if method_id == ice_rpc::codegen::method_id_of("add") {
+        if method_id == 993596020u32 {
             return ::std::option::Option::Some("add");
         }
-        if method_id == ice_rpc::codegen::method_id_of("get") {
+        if method_id == 1410115415u32 {
             return ::std::option::Option::Some("get");
         }
-        if method_id == ice_rpc::codegen::method_id_of("put") {
+        if method_id == 1769118190u32 {
             return ::std::option::Option::Some("put");
         }
-        if method_id == ice_rpc::codegen::method_id_of("notify") {
+        if method_id == 2691530300u32 {
             return ::std::option::Option::Some("notify");
         }
         ::std::option::Option::None

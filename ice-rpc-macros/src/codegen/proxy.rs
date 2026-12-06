@@ -315,12 +315,12 @@ fn gen_call_expr(input: &ProxyMethodGenInput<'_>) -> TokenStream {
         service_ref,
         ..
     } = input;
-    let fn_name = &method.fn_name;
     let var_name = &method.var_name;
     let arg_names = &method.arg_names;
     let ok_type = &method.ok_type;
     let err_type = &method.err_type;
-    let method_name_str = fn_name.to_string();
+    // The id comes from the model: the reader of this module never hashes a name.
+    let method_id = method.method_id;
 
     quote! {
         {
@@ -328,7 +328,7 @@ fn gen_call_expr(input: &ProxyMethodGenInput<'_>) -> TokenStream {
             ice_rpc::codegen::serialize_and_call::<#ok_type, #err_type, _>(
                 #group,
                 #service_ref,
-                ice_rpc::codegen::method_id_of(#method_name_str),
+                #method_id,
                 &req_val,
             )
             .unwrap_or_else(ice_rpc::Observable::from_technical_error)
@@ -504,10 +504,9 @@ fn gen_oneway_call_expr(input: &ProxyOnewayGenInput<'_>) -> TokenStream {
         service_ref,
         ..
     } = input;
-    let fn_name = &method.fn_name;
     let var_name = &method.var_name;
     let arg_names = &method.arg_names;
-    let method_name_str = fn_name.to_string();
+    let method_id = method.method_id;
 
     quote! {
         {
@@ -515,7 +514,7 @@ fn gen_oneway_call_expr(input: &ProxyOnewayGenInput<'_>) -> TokenStream {
             ice_rpc::codegen::serialize_and_send_one_way(
                 #group,
                 #service_ref,
-                ice_rpc::codegen::method_id_of(#method_name_str),
+                #method_id,
                 &req_val,
             )
         }

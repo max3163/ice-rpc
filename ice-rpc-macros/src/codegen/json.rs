@@ -572,6 +572,8 @@ pub fn gen_json_provider_method(
     no_tracing: bool,
 ) -> TokenStream {
     let method_name_str = method.fn_name.to_string();
+    // The model computed the wire id once; the name stays for the span.
+    let method_id = method.method_id;
 
     if method.oneway {
         let handler = if no_tracing {
@@ -584,7 +586,7 @@ pub fn gen_json_provider_method(
         return quote! {
             {
                 dispatcher.oneway_method(
-                    ice_rpc::codegen::method_id_of(#method_name_str),
+                    #method_id,
                     move |header: ice_rpc::codegen::RpcHeader,
                           payload: &[u8],
                           _emitter: ice_rpc::codegen::OwnedEmitter|
@@ -611,7 +613,7 @@ pub fn gen_json_provider_method(
     quote! {
         {
             dispatcher.method(
-                ice_rpc::codegen::method_id_of(#method_name_str),
+                #method_id,
                 move |header: ice_rpc::codegen::RpcHeader,
                       payload: &[u8],
                       emitter: ice_rpc::codegen::OwnedEmitter|

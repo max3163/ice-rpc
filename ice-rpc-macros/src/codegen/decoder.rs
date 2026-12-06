@@ -120,10 +120,13 @@ pub fn gen_decoder(input: &DecoderGenInput<'_>) -> TokenStream {
         let method_name = method.fn_name.to_string();
         let method_lit = LitStr::new(&method_name, var_name.span());
         let arg_names = &method.arg_names;
+        // The generated `method_name` takes the wire id in an argument that is
+        // itself named `method_id`; this is the value the model hashed.
+        let wire_id = method.method_id;
 
         // The wire carries only the method id: this table resolves it back to a name.
         method_name_arms.push(quote! {
-            if method_id == ice_rpc::codegen::method_id_of(#method_lit) {
+            if method_id == #wire_id {
                 return ::std::option::Option::Some(#method_lit);
             }
         });

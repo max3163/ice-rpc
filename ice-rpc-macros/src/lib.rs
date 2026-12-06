@@ -8,6 +8,7 @@
 mod codegen;
 mod entry;
 mod features;
+mod hash;
 mod model;
 
 /// Golden comparison of the whole `#[service]` expansion.
@@ -20,7 +21,7 @@ pub(crate) const SERVICE_NAME_LEN: usize = 64;
 
 use proc_macro::TokenStream;
 use quote::quote;
-use syn::{Ident, ItemTrait, Type};
+use syn::{Ident, ItemTrait, LitStr, Type};
 
 use crate::features::Features;
 use crate::model::{AllocationPolicy, ChannelName, ServiceAttr, ServiceModel};
@@ -209,6 +210,31 @@ fn expand_service_with(
     // Next to the identity: a span shows the name, the header only carries its hash.
     let service_name = quote! { <#proxy_name>::SERVICE_NAME };
 
+    // The method ids come from the model, which hashed each name with the macro's
+    // own copy of FNV-1a (see `hash.rs`) to refuse a collision while reading the
+    // trait. These assertions pin that copy to the runtime one, which stays the
+    // authority for observers and hand-written callers: a drift would leave a
+    // method the transport routes nameless to the observer, and only a build-time
+    // check can catch it before that happens in production.
+    let method_id_checks = model.methods.iter().map(|method| {
+        let name = LitStr::new(&method.fn_name.to_string(), method.fn_name.span());
+        let id = method.method_id;
+        let message = LitStr::new(
+            &format!(
+                "ice-rpc: the macro and ice_rpc::codegen::method_id_of disagree on the id of \
+                 `{}`; the two FNV-1a implementations must stay identical",
+                method.fn_name
+            ),
+            method.fn_name.span(),
+        );
+        quote! {
+            const _: () = ::core::assert!(
+                #id == ice_rpc::codegen::method_id_of(#name),
+                #message
+            );
+        }
+    });
+
     let mut req_variants = Vec::new();
     let mut proxy_blocking_methods = Vec::new();
     let mut proxy_oneway_calls = Vec::new();
@@ -387,6 +413,9 @@ fn expand_service_with(
                     #service_version,
                 );
         }
+
+        // One per method: the emitted id must be the one the runtime derives.
+        #(#method_id_checks)*
 
         #native_dispatcher
 

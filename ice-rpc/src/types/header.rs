@@ -185,6 +185,10 @@ pub struct RpcHeader {
     /// [`method_id_of`] of the method name, exactly as [`service_id`](Self::service_id)
     /// is the hash of the service name. The method is routed before the payload
     /// is decoded, so an unknown method is rejected without ever decoding.
+    ///
+    /// `#[service]` hashes the name while it expands, so both the id and the
+    /// refusal of two names that would share it happen at build time; the
+    /// generated code carries the result as a literal constant.
     pub method_id: u32,
     /// W3C `traceparent` version byte (always `0` today).
     ///
@@ -372,6 +376,13 @@ pub const fn service_id_of(name: &str) -> u32 {
 /// route — and reject an unknown method — before decoding the payload. The name
 /// itself stays compile-time knowledge of the generated code (logs, spans, the
 /// observer's registry), never a wire field.
+///
+/// This function stays the authority: an observer and a hand-written caller name
+/// a method through it. `#[service]` keeps its own copy of the hash to detect a
+/// collision between two method names while the trait is read — a runtime check
+/// could only report the two ids — and the expansion asserts the two
+/// implementations agree. The values pinned by the tests of both crates are the
+/// same, so a silent drift fails at build time rather than on the wire.
 #[inline]
 pub const fn method_id_of(name: &str) -> u32 {
     fnv1a_u32(name.as_bytes())
@@ -552,6 +563,9 @@ mod tests {
     fn method_id_is_stable_and_distinguishes_names() {
         // Same primitive as `service_id_of`: the offset basis is pinned.
         assert_eq!(method_id_of(""), 0x811c_9dc5);
+        // Pinned twice: `ice-rpc-macros/src/hash.rs` asserts this very value, so
+        // the macro's copy and this one cannot drift without a test failing.
+        assert_eq!(method_id_of("get_user_age"), 0xebb6_86ef);
 
         const ID: u32 = method_id_of("get_user_age");
         assert_eq!(ID, method_id_of("get_user_age"));

@@ -71,6 +71,8 @@ fn gen_registration(
     let arg_names = &method.arg_names;
     let arg_types = &method.arg_types;
     let method_name_str = fn_name.to_string();
+    // The model computed it once; the name stays for the span and the log line.
+    let method_id = method.method_id;
 
     // The decode closure: the request enum variant becomes the method's
     // arguments. `Ok(())` for a zero-argument method, the value itself for one
@@ -90,7 +92,7 @@ fn gen_registration(
             {
                 let service_impl = service_impl.clone();
                 dispatcher.oneway_method(
-                    ice_rpc::codegen::method_id_of(#method_name_str),
+                    #method_id,
                     move |header: ice_rpc::codegen::RpcHeader,
                           payload: &[u8],
                           _emitter: ice_rpc::codegen::OwnedEmitter|
@@ -116,7 +118,7 @@ fn gen_registration(
         {
             let service_impl = service_impl.clone();
             dispatcher.method(
-                ice_rpc::codegen::method_id_of(#method_name_str),
+                #method_id,
                 move |header: ice_rpc::codegen::RpcHeader,
                       payload: &[u8],
                       emitter: ice_rpc::codegen::OwnedEmitter|

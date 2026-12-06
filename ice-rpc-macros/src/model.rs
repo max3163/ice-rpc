@@ -18,6 +18,7 @@ use syn::{ItemTrait, LitInt, LitStr, TraitItem, Type, Visibility};
 
 use crate::SERVICE_NAME_LEN;
 use crate::codegen::helpers::{extract_rpc_result_types, g_variant_name, is_unit_type};
+use crate::hash::method_id_of;
 
 /// How the **channel** of a service is named in `#[service]`.
 ///
@@ -365,6 +366,13 @@ fn validate_name(kind: NameKind, name: &str, span: Span) -> syn::Result<()> {
 pub struct RpcMethod {
     /// Method name, as written in the trait.
     pub fn_name: Ident,
+    /// Identifier of the method on the wire (FNV-1a of [`fn_name`](Self::fn_name)).
+    ///
+    /// Computed **once**, while the model is read, so every generator emits the
+    /// same 4-byte constant and the collision check can compare values instead of
+    /// re-reading names. `u32`, not a `u32` expression: the model needs the
+    /// number, and `ToTokens` turns it back into a typed literal for the codegen.
+    pub method_id: u32,
     /// Request-enum variant holding the arguments
     /// (`{Trait}Request::{Variant}`).
     pub var_name: Ident,
@@ -458,6 +466,29 @@ impl ServiceModel {
             })
             .collect::<syn::Result<Vec<_>>>()?;
 
+        // Two distinct names can hash to the same 4-byte id, and the wire has no
+        // second field to tell them apart: the dispatcher would silently keep the
+        // last handler registered and the other method would become unreachable.
+        // Refusing the collision here, on the second method, is the only point
+        // where both names are still known — a runtime check could only report
+        // the two ids.
+        for (index, method) in methods.iter().enumerate() {
+            let Some(previous) = methods[..index]
+                .iter()
+                .find(|earlier| earlier.method_id == method.method_id)
+            else {
+                continue;
+            };
+            return Err(syn::Error::new(
+                method.fn_name.span(),
+                format!(
+                    "method id collision: '{}' and '{}' both hash to {:#010x}; \
+                     rename one of them",
+                    previous.fn_name, method.fn_name, method.method_id
+                ),
+            ));
+        }
+
         Ok(Self {
             trait_name: trait_name.clone(),
             visibility,
@@ -481,8 +512,11 @@ impl ServiceModel {
     /// Reads one method: name, arguments and return types.
     fn read_method(method: &syn::TraitItemFn) -> syn::Result<RpcMethod> {
         let fn_name = method.sig.ident.clone();
-        // No length limit: the wire carries the method id, not the name.
+        // No length limit: the wire carries the id, not the name. The id is
+        // computed here, once, so every generator and the collision check below
+        // read the same value.
         let fn_name_str = fn_name.to_string();
+        let method_id = method_id_of(&fn_name_str);
 
         let mut arg_names = Vec::new();
         let mut arg_types = Vec::new();
@@ -524,6 +558,7 @@ impl ServiceModel {
         Ok(RpcMethod {
             var_name: Ident::new(&g_variant_name(&fn_name_str), fn_name.span()),
             fn_name,
+            method_id,
             arg_names,
             arg_types,
             output_type,
@@ -685,6 +720,44 @@ mod tests {
             numbered,
             vec![(0, "first".to_string()), (1, "second".to_string())]
         );
+    }
+
+    #[test]
+    fn a_method_carries_its_wire_id() {
+        let model = model(
+            quote! {},
+            quote! {
+                trait Db {
+                    async fn get_user_age(&self) -> Observable<i32, E>;
+                }
+            },
+        );
+        // The value `ice-rpc`'s `method_id_of` pins for the same name.
+        assert_eq!(model.methods[0].method_id, 0xebb6_86ef);
+    }
+
+    /// The wire has one 4-byte id per method: two names sharing it would leave one
+    /// of them unreachable, so the model refuses the pair while both are known.
+    #[test]
+    fn colliding_method_names_are_refused() {
+        // A real FNV-1a 32-bit collision (0xe9cfad21).
+        let attr: ServiceAttr = syn::parse2(quote! {}).expect("attribute should parse");
+        let item: ItemTrait = syn::parse2(quote! {
+            trait Colliding {
+                async fn m763399(&self) -> Observable<u8, String>;
+                async fn m1109514(&self) -> Observable<u8, String>;
+            }
+        })
+        .expect("trait should parse");
+
+        let err = match ServiceModel::read(&attr, &item) {
+            Ok(_) => panic!("two names sharing one wire id must be refused"),
+            Err(err) => err,
+        };
+        let message = err.to_string();
+        assert!(message.contains("m763399"), "{message}");
+        assert!(message.contains("m1109514"), "{message}");
+        assert!(message.contains("0xe9cfad21"), "{message}");
     }
 
     #[test]

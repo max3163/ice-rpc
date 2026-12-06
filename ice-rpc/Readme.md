@@ -343,8 +343,9 @@ The consumer prints `Hello Alice!`. Stop the provider with Ctrl+C.
 
 Internal concepts (`NodeId`, `WireEvent`, the transport entry points, …) are
 exposed through the doc-hidden `ice_rpc::codegen` module and used by
-`ice-rpc-macros`. The transport itself is a publish/subscribe pair of channels
-per service, correlated by an 8-byte id: see `ice_rpc::transport`.
+`ice-rpc-macros`. The transport itself is one publish/subscribe pair of channels
+per group of services (the `group` of `#[service]`), correlated by an 8-byte
+id: see `ice_rpc::transport`.
 
 ## Consumption
 

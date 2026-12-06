@@ -11,7 +11,7 @@
 
 The **header is zero-copy** — written and read in place — while the **payload is rkyv-serialized**, copied once into the shared-memory sample, and read in place on the receiving side. [§5](#5-payload-encoding) gives the per-step detail.
 
-From a simple Rust trait annotated with `#[service]`, the procedural macro automatically generates the entire IPC code: client, server, proxy and lifecycle. The transport is iceoryx2's **publish/subscribe**: one request channel and one response channel per logical service, correlated by an 8-byte request id, which keeps the throughput close to the raw bus (see [§4](#4-transport--publishsubscribe-with-correlation-ids)).
+From a simple Rust trait annotated with `#[service]`, the procedural macro automatically generates the entire IPC code: client, server, proxy and lifecycle. The transport is iceoryx2's **publish/subscribe**: one request channel and one response channel per group of services (the `group` of `#[service]`, defaulting to the service name), correlated by an 8-byte request id (`u32` process id ++ `u32` counter), which keeps the throughput close to the raw bus (see [§4](#4-transport--publishsubscribe-with-correlation-ids)).
 
 **Requirements.** Rust **1.97** or newer — declared as `rust-version` in the workspace manifest. The floor is imposed by `trillium-http` 1.7.2, reached only through the optional `http` feature family: it calls `usize::bit_width`, stable since 1.97, and declares **no** `rust-version`, so cargo's MSRV-aware resolution cannot see it — only a build run on the floor can. The other candidates sit below it: the optional `process-metrics` feature of `ice-rpc-monitor` (`sysinfo` 0.39) needs **1.95**, `iceoryx2` 0.10 needs **1.89**, and the N-API bindings **1.88**. The declared value is not a claim: a dedicated CI job reads it from this manifest, installs exactly that toolchain and compiles the workspace _and_ every optional feature with it, since an optional feature no job builds is where the floor silently drifts — and it did, twice. The workspace also enforces a shared lint baseline, adopted by every member through `[workspace.lints]`: `unsafe_op_in_unsafe_fn`, `missing_docs`, `undocumented_unsafe_blocks` (every `unsafe` block carries a `// SAFETY:` justification) and `unwrap_used` (`unwrap` is banned in library code, since it would turn a recoverable error into a process abort under the release profile's `panic = "abort"`). Test, example and benchmark targets opt out of `unwrap_used` explicitly, at the top of the file.
 
@@ -84,20 +84,20 @@ sequenceDiagram
 │  │  Proxy       │                                    │  Proxy       │        │
 │  │  (Consumer)  │                                    │  (Provider)  │        │
 │  │   │          │                                    │   │          │        │
-│  │   ▼          │   {service}_req   (pub/sub)        │   ▼          │        │
+│  │   ▼          │   {channel}_req   (pub/sub)        │   ▼          │        │
 │  │  Transport   │────────────────────────────────►   │  Transport   │        │
-│  │  publisher   │   {service}_resp  (pub/sub)        │  subscriber  │        │
+│  │  publisher   │   {channel}_resp  (pub/sub)        │  subscriber  │        │
 │  │  + responder │◄────────────────────────────────   │  + dispatcher│        │
 │  │              │                                    │              │        │
-│  │  one thread  │   {service}_{req,resp}_notify      │  one thread  │        │
-│  │  per service │◄─────────────(event)─────────────► │  per service │        │
+│  │  one thread  │   {channel}_{req,resp}_notify      │  one thread  │        │
+│  │  per channel │◄─────────────(event)─────────────► │  per channel │        │
 │  └──────────────┘                                    └──────────────┘        │
 │                                                                              │
-│   iceoryx2 services per logical service:                                     │
-│     • {service}_req         consumer → provider requests                     │
-│     • {service}_resp        provider → consumer responses                    │
-│     • {service}_req_notify  wake-up signal for the provider                  │
-│     • {service}_resp_notify wake-up signal for the consumer                  │
+│   iceoryx2 services per channel (a group of services):                       │
+│     • {channel}_req         consumer → provider requests                     │
+│     • {channel}_resp        provider → consumer responses                    │
+│     • {channel}_req_notify  wake-up signal for the provider                  │
+│     • {channel}_resp_notify wake-up signal for the consumer                  │
 └──────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -768,8 +768,8 @@ by the dependencies declared via
 │  │                                                                   │
 │  └─ 3. spawn_native_service(name, dispatcher, cancel_token)          │
 │        └─ one background thread:                                     │
-│             • opens {service}_req / {service}_resp                   │
-│             • blocks on the WaitSet attached to {service}_req_notify │
+│             • opens {channel}_req / {channel}_resp                   │
+│             • blocks on the WaitSet attached to {channel}_req_notify │
 │             • dispatches each request and publishes the responses    │
 └──────────────────────────────────────────────────────────────────────┘
 ```
@@ -786,8 +786,8 @@ by the dependencies declared via
 │  │                                                                   │
 │  └─ native_call(service, method, payload)                            │
 │       1. consumer_ports(service)  [cached per process]               │
-│          • {service}_req publisher  + notifier                       │
-│          • {service}_resp subscriber + listener                      │
+│          • {channel}_req publisher  + notifier                       │
+│          • {channel}_resp subscriber + listener                      │
 │          • one response dispatch thread                              │
 │       2. cid = next_correlation_id()                                 │
 │       3. register_response_handler(cid, typed handler)               │
@@ -829,7 +829,7 @@ by the dependencies declared via
 │    ▼                                                       WaitSet       │
 │  rx.recv() waits...                                       woken up       │
 │                                                           │               │
-│                                              drain {service}_req          │
+│                                              drain {channel}_req          │
 │                                              read header; decode payload  │
 │                                              dispatcher.dispatch(method)  │
 │                                                           │               │
@@ -839,7 +839,7 @@ by the dependencies declared via
 │                                                notifier.notify() ────►    │
 │                                                                           │
 │  WaitSet woken up                                                         │
-│  drain {service}_resp                                                     │
+│  drain {channel}_resp                                                     │
 │    → cid → response_handlers[cid]                                         │
 │    → decode_aligned::<WireEvent<T, E>>                                    │
 │    → tx.try_send_event(Event::Next(30))                                   │

@@ -103,6 +103,13 @@ facade:
   requires and no derive can produce: `#[ice_rpc::payload(display)]` generates
   one, delegating to the `Debug` form, for the payloads whose author does not
   write a better rendering by hand;
+- a recursive payload — a tree whose field contains the type itself — asks for
+  `#[ice_rpc::payload(recursive)]`: the macro supplies the rkyv bounds and
+  marks the recursive fields, so the contract writes no `omit_bounds` or
+  `*_bounds`. A field the macro cannot see (a type alias, a qualified path, one
+  edge of a mutual recursion) is marked `#[ice_rpc(recursive)]`. Generic
+  recursive types, the wrapper restriction and the depth warning are documented
+  on the macro;
 - a service implementation is annotated with `#[ice_rpc::async_trait]`, the
   re-exported `async-trait` attribute — no `async-trait` dependency of your own;
 - everything `#[service]` generates names `log` (and the rest) through

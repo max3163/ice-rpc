@@ -56,9 +56,9 @@
 //!             return ice_rpc::throw_error(GreeterError::EmptyName);
 //!         }
 //!         // One value, then completion. A handler streaming several values uses
-//!         // the wire-level `ice_rpc::codegen::channel(capacity)`, which returns a
-//!         // `(Sender, Observable)` pair whose `send_complete_with` closes the
-//!         // stream with its last value.
+//!         // `Observable::create(capacity, |subscriber| async move { … })`, the
+//!         // `new Observable(subscriber => …)` shape: `subscriber.next(value)`
+//!         // pushes each block and `subscriber.complete()` closes the stream.
 //!         ice_rpc::of(format!("Hello {name}!"))
 //!     }
 //! }
@@ -377,8 +377,8 @@ pub use service_traits::ServiceInit;
 // ── Public API: the reactive vocabulary ─────────────────────────────
 // Defined by `ice-rpc-rx` and re-exported unchanged: one single stream type.
 pub use ice_rpc_rx::{
-    CancellationToken, Event, Observable, ObservableError, RpcError, defer, from, from_future, of,
-    throw_error,
+    CancellationToken, Event, Observable, ObservableError, RpcError, Subscriber, defer, from,
+    from_future, of, throw_error,
 };
 #[cfg(feature = "operators")]
 pub use ice_rpc_rx::{RetryPolicy, Subject, Subscription, retry_with};

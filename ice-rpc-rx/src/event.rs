@@ -5,6 +5,9 @@
 //! channel. Nothing here knows about the wire: framing and serialization belong
 //! to the transport, which converts these events to its own representation.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use crate::error::RpcError;
 
 /// The single error type of the whole streaming API.
@@ -216,5 +219,107 @@ impl<T, E> Sender<T, E> {
     #[inline]
     pub(crate) fn is_closed(&self) -> bool {
         self.inner.is_closed()
+    }
+}
+
+/// High-level producer handle passed to
+/// [`Observable::create`](crate::Observable::create).
+///
+/// `Subscriber` is the RxJS-shaped view of a [`Sender`]: [`next`](Self::next),
+/// [`complete`](Self::complete) and [`error`](Self::error) match the three
+/// methods of an RxJS `Subscriber`. It tracks its terminal event so a producer
+/// that returns without ending the stream still produces exactly one
+/// `Complete`.
+///
+/// Cloning shares the terminal flag with the original: a clone that completes
+/// ends the stream for every clone.
+pub struct Subscriber<T, E> {
+    sender: Sender<T, E>,
+    terminated: Arc<AtomicBool>,
+}
+
+impl<T, E> Subscriber<T, E> {
+    /// Builds a subscriber from its low-level sender and the shared terminal
+    /// flag.
+    pub(crate) fn new(sender: Sender<T, E>, terminated: Arc<AtomicBool>) -> Self {
+        Self { sender, terminated }
+    }
+
+    /// Pushes one business value.
+    ///
+    /// Returns `Err` when the consumer is gone or the stream is already
+    /// terminated; the value is then returned in the error.
+    pub async fn next(&self, value: T) -> Result<(), async_channel::SendError<Event<T, E>>> {
+        if self.terminated.load(Ordering::SeqCst) {
+            return Err(async_channel::SendError(Event::Next(value)));
+        }
+        self.sender.send_next(value).await
+    }
+
+    /// Ends the stream normally.
+    ///
+    /// Idempotent: only the first terminal event is sent.
+    pub async fn complete(&self) -> Result<(), async_channel::SendError<Event<T, E>>> {
+        if self.terminated.swap(true, Ordering::SeqCst) {
+            return Ok(());
+        }
+        self.sender.send_complete().await
+    }
+
+    /// Ends the stream with a business error.
+    ///
+    /// Idempotent: only the first terminal event is sent.
+    pub async fn error(&self, error: E) -> Result<(), async_channel::SendError<Event<T, E>>> {
+        if self.terminated.swap(true, Ordering::SeqCst) {
+            return Ok(());
+        }
+        self.sender.send_error(error).await
+    }
+
+    /// Forwards a complete [`Event`], technical errors included.
+    ///
+    /// A terminal event marks the subscriber as terminated; an event emitted
+    /// after that is rejected.
+    pub async fn event(
+        &self,
+        event: Event<T, E>,
+    ) -> Result<(), async_channel::SendError<Event<T, E>>> {
+        if event.is_terminal() {
+            if self.terminated.swap(true, Ordering::SeqCst) {
+                return Ok(());
+            }
+        } else if self.terminated.load(Ordering::SeqCst) {
+            return Err(async_channel::SendError(event));
+        }
+        self.sender.send_event(event).await
+    }
+
+    /// Returns `true` once the consumer is gone.
+    pub fn is_closed(&self) -> bool {
+        self.sender.inner.is_closed()
+    }
+
+    /// Returns the low-level [`Sender`], for producers that need the
+    /// non-blocking or wire-event variants.
+    pub fn sender(&self) -> &Sender<T, E> {
+        &self.sender
+    }
+}
+
+impl<T, E> Clone for Subscriber<T, E> {
+    fn clone(&self) -> Self {
+        Self {
+            sender: self.sender.clone(),
+            terminated: Arc::clone(&self.terminated),
+        }
+    }
+}
+
+impl<T, E> std::fmt::Debug for Subscriber<T, E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Subscriber")
+            .field("terminated", &self.terminated.load(Ordering::Relaxed))
+            .field("closed", &self.is_closed())
+            .finish()
     }
 }

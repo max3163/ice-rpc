@@ -48,14 +48,14 @@ Every operator is an inherent method on `Observable`, so there is nothing to
 import and one single stream type runs from the first operator to the last. Each
 method carries its semantics and a runnable example in the crate documentation.
 
-| ReactiveX category | Operators |
-|---|---|
-| Transforming | `map`, `map_err`, `scan`, `switch_map` (projection: an `Observable` or a `Future` producing one) |
-| Filtering | `filter`, `take`, `distinct_until_changed`, `skip`, `first`, `first_with` |
-| Combining | `merge`, `start_with` |
-| Conditional / Boolean | `take_until`, `take_until_token` |
-| Error handling | `catch_error`, `retry_with` |
-| Utility | `tap`, `finalize`, `delay`, `timeout` |
+| ReactiveX category             | Operators                                                                                        |
+| ------------------------------ | ------------------------------------------------------------------------------------------------ |
+| Transforming                   | `map`, `map_err`, `scan`, `switch_map` (projection: an `Observable` or a `Future` producing one) |
+| Filtering                      | `filter`, `take`, `distinct_until_changed`, `skip`, `first`, `first_with`                        |
+| Combining                      | `merge`, `start_with`                                                                            |
+| Conditional / Boolean          | `take_until`, `take_until_token`                                                                 |
+| Error handling                 | `catch_error`, `retry_with`                                                                      |
+| Utility                        | `tap`, `finalize`, `delay`, `timeout`                                                            |
 | Terminals (they end the chain) | `collect`, `first_value`, `last_value`, `for_each`, `subscribe`, `subscribe_all`, `next`, `recv` |
 
 A projection handed to `switch_map`, the right operand of `merge` and the
@@ -82,28 +82,28 @@ implementation can recover from a transport, discovery or protocol failure.
 
 ## Layout
 
-| Module | Contents |
-|--------|----------|
-| `event` | `Event`, `ObservableError`, the producer-side `Sender` |
-| `stream` | `Observable`, `channel`, `unbounded_channel` |
-| `error` | `RpcError`, the technical error of the whole stack |
-| `creation` | `from`, `of`, `throw_error`, `defer`, `from_future`, `ObservableInput` |
-| `subject` | `Subject`, the multicast source *(gated by `operators`)* |
-| `subscribe` | `Subscription`, the cancellation handle — awaited to join the subscription (`sub.await`) *(gated by `operators`)* |
-| `transform` | the operators, carried by `Observable` *(gated by `operators`)* |
-| `rt` | execution facade (`spawn`, `Spawner`, `sleep`, `block_on`) and `CancellationToken` |
+| Module      | Contents                                                                                                          |
+| ----------- | ----------------------------------------------------------------------------------------------------------------- |
+| `event`     | `Event`, `ObservableError`, the producer-side `Sender`                                                            |
+| `stream`    | `Observable`, `channel`, `unbounded_channel`                                                                      |
+| `error`     | `RpcError`, the technical error of the whole stack                                                                |
+| `creation`  | `from`, `of`, `throw_error`, `defer`, `from_future`, `ObservableInput`, `Observable::create`                      |
+| `subject`   | `Subject`, the multicast source _(gated by `operators`)_                                                          |
+| `subscribe` | `Subscription`, the cancellation handle — awaited to join the subscription (`sub.await`) _(gated by `operators`)_ |
+| `transform` | the operators, carried by `Observable` _(gated by `operators`)_                                                   |
+| `rt`        | execution facade (`spawn`, `Spawner`, `sleep`, `block_on`) and `CancellationToken`                                |
 
 ## Execution modes
 
 The facade has one **full mode per host runtime**, and a fallback for a
 deployment that has none:
 
-| Feature | `spawn` | `sleep` | blocking pool |
-|---|---|---|---|
-| `rt-async` (default) | an `async-executor` instance this crate owns, on `available_parallelism()` OS threads | `futures-timer` | `blocking` |
-| `tokio` | `tokio::spawn` | `tokio::time::sleep` | tokio's pool |
-| `smol` | `smol::spawn` (the application's global executor) | `smol::Timer` | `smol::unblock` |
-| `rt-none` | *absent* — no executor | *absent* — no timer | dedicated-thread `spawn_blocking` |
+| Feature              | `spawn`                                                                               | `sleep`              | blocking pool                     |
+| -------------------- | ------------------------------------------------------------------------------------- | -------------------- | --------------------------------- |
+| `rt-async` (default) | an `async-executor` instance this crate owns, on `available_parallelism()` OS threads | `futures-timer`      | `blocking`                        |
+| `tokio`              | `tokio::spawn`                                                                        | `tokio::time::sleep` | tokio's pool                      |
+| `smol`               | `smol::spawn` (the application's global executor)                                     | `smol::Timer`        | `smol::unblock`                   |
+| `rt-none`            | _absent_ — no executor                                                                | _absent_ — no timer  | dedicated-thread `spawn_blocking` |
 
 `ice-rpc` forwards its own features here, so the choice is made once, at the top
 of the dependency tree. The modes are exclusive (`tokio` + `smol` is a compile
@@ -120,7 +120,7 @@ reactive surface (operators, `Subject`, `Subscription`) is a separate
 becomes a hidden dependency of a build that does not use it.
 
 A full mode, rather than a single runtime-agnostic executor, is what lets the
-process run *one* pool: the fallback adds no reactor (the core does no async
+process run _one_ pool: the fallback adds no reactor (the core does no async
 I/O), the smol mode lets the application and the crate share one executor, and
 the tokio mode drops `async-executor`, `blocking` and `futures-timer` entirely.
 The modes are enforced by `cargo tree` assertions in CI, one per mode.

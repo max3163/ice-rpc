@@ -9,10 +9,10 @@
 //!
 //! | Module | Contents |
 //! |--------|----------|
-//! | `event` | [`Event`], [`ObservableError`] and the producer-side [`Sender`] |
+//! | `event` | [`Event`], [`ObservableError`], the producer-side [`Sender`] and [`Subscriber`] |
 //! | `stream` | [`Observable`] and the local [`channel`] constructors |
 //! | `error` | [`RpcError`], the technical error of the whole stack |
-//! | `creation` | [`from`], [`of`], [`throw_error`], [`defer`], [`from_future`], [`ObservableInput`] |
+//! | `creation` | [`from`], [`of`], [`throw_error`], [`defer`], [`from_future`], [`ObservableInput`], [`Observable::create`] |
 //! | `subject` | [`Subject`], the multicast source |
 //! | `subscribe` | [`Subscription`], the cancellation handle — and the `Future` awaited to join it |
 //! | `transform` | the operators carried by [`Observable`] |
@@ -105,7 +105,7 @@ mod tests;
 
 pub use creation::{ObservableInput, defer, from, from_future, of, throw_error};
 pub use error::RpcError;
-pub use event::{Event, ObservableError, Sender};
+pub use event::{Event, ObservableError, Sender, Subscriber};
 pub use rt::CancellationToken;
 pub use stream::{Observable, channel, unbounded_channel};
 #[cfg(feature = "operators")]

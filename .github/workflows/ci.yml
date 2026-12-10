@@ -10,8 +10,15 @@ env:
 
 jobs:
   build-and-test:
-    name: Build & test (Windows)
-    runs-on: windows-latest
+    name: Build & test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # Full parity across hosts: the transport, the runtime modes and the
+        # generated code are exercised on both Linux and Windows, not just the
+        # OS the primary developer happens to use.
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
 

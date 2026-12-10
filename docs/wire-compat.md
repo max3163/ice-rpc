@@ -210,16 +210,19 @@ that collects nothing emits exactly what it emitted before and the header is
 unchanged.
 
 The service and the method are identified by their **4-byte hash**
-(`service_id_of` / `method_id_of`) rather than their names: the name is
+(`service_id_of` / `method_id_of`) rather than their names: the exposed name is
 compile-time knowledge of the generated code (logs, spans, the observer's
-registry) and is never a wire field. `#[service]` hashes each method while it
-expands — so two names that would share one id are refused at build time, where
-both names are still known, instead of one handler silently replacing the other
-at registration — and it emits the id as a literal constant. A `const`
-assertion pins that literal against `method_id_of`, which stays the authority
-for an observer and a hand-written caller. An observer that did not link the
-service definitions renders the hexadecimal id instead, exactly as it does for
-an unlinked service.
+registry) and is never a wire field. A method's exposed name is its Rust name
+unless `#[name("…")]` overrides it; the hash follows the override, so renaming a
+method through `#[name]` changes its wire id (provider and consumer must be
+rebuilt together). `#[service]` hashes each method while it expands — so two
+names that would share one id are refused at build time, where both names are
+still known, instead of one handler silently replacing the other at
+registration — and it emits the id as a literal constant. A `const` assertion
+pins that literal against `method_id_of`, which stays the authority for an
+observer and a hand-written caller. An observer that did not link the service
+definitions renders the hexadecimal id instead, exactly as it does for an
+unlinked service.
 
 Three consequences worth keeping in mind:
 

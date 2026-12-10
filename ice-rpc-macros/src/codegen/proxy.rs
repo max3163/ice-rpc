@@ -382,7 +382,8 @@ pub fn gen_proxy_method(input: &ProxyMethodGenInput<'_>) -> TokenStream {
     let arg_names = &method.arg_names;
     let arg_types = &method.arg_types;
     let output_type = &method.output_type;
-    let method_name_str = fn_name.to_string();
+    // The exposed name labels the span/log; the call still uses the Rust name.
+    let method_name_str = method.wire_name.clone();
 
     let local_scope = if *no_tracing {
         quote! { ice_rpc::codegen::local_call_scoped_untraced }
@@ -447,7 +448,8 @@ pub fn gen_proxy_blocking_method(input: &ProxyMethodGenInput<'_>) -> TokenStream
     let arg_names = &method.arg_names;
     let arg_types = &method.arg_types;
     let output_type = &method.output_type;
-    let method_name_str = fn_name.to_string();
+    // The exposed name labels the span/log; the call still uses the Rust name.
+    let method_name_str = method.wire_name.clone();
     let blocking_name = format_ident!("{}_blocking", fn_name);
 
     let local_scope = if *no_tracing {

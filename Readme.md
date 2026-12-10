@@ -299,6 +299,25 @@ generic implementation.
 | `version` | integer           | `1`          | Service interface version (part of the request frame).                                                                                            |
 | `group`   | string or `const` | service name | Channel shared with the other services of the group: one request channel, one response channel and one dispatch thread, routed by the service id. |
 
+### 3.3. Method names
+
+A method is keyed by its Rust name. A `#[name("…")]` attribute on the trait method
+overrides that **exposed** key — the `method_id` hashes it, and the JSON and
+monitoring surfaces dispatch on it — while the Rust method keeps its own name:
+
+```rust
+#[service("ConfigService")]
+pub trait ConfigService {
+    #[name("GetName")]
+    async fn get(&self, key: String) -> Observable<String, ConfigError>;
+}
+```
+
+The Rust method stays `get`; a JSON caller uses
+`callService("ConfigService", "GetName", …)`. Both `#[name("…")]` and
+`#[name = "…"]` are accepted, and two methods of one service must not expose the
+same name.
+
 ---
 
 ## 4. Transport — publish/subscribe with correlation ids
@@ -383,7 +402,7 @@ place by the bus, so it costs no serialization and no allocation.
 | `parent_span_id`      | `u64`      | W3C `parent-id`: the span of the caller, onto which the receiver parents its own span (never zero for a traced call) |
 | `span_id`             | `u64`      | W3C `span-id` of the hop that emitted the sample; unique per span and never zero                                     |
 | `service_id`          | `u32`      | FNV-1a of the service name; selects the dispatcher inside a shared channel                                           |
-| `method_id`           | `u32`      | FNV-1a of the method name; selects the handler inside the service, before any payload decode                         |
+| `method_id`           | `u32`      | FNV-1a of the exposed method name (the Rust name unless `#[name]` overrides it); selects the handler before any payload decode |
 | `traceparent_version` | `u8`       | W3C `traceparent` version byte (always `0`)                                                                          |
 | `event_kind`          | `u8`       | `Request` / `Next` / `Complete` / `Error` / `RpcError`                                                               |
 | `protocol_version`    | `u16`      | framing version, validated by the provider                                                                           |

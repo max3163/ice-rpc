@@ -50,7 +50,9 @@ pub fn gen_json_provider_from_request_fn(input: &JsonGenInput<'_>) -> TokenStrea
     let match_arms: Vec<TokenStream> = methods
         .iter()
         .map(|m| {
-            let fn_name_str = m.fn_name.to_string();
+            // The JSON bridge dispatches on the exposed name, so `#[name(..)]`
+            // must drive the match arm.
+            let fn_name_str = m.wire_name.clone();
             let var_name = &m.var_name;
             let arg_names = &m.arg_names;
             let arg_types = &m.arg_types;
@@ -180,7 +182,7 @@ pub fn gen_json_provider_from_response_fn(input: &JsonGenInput<'_>) -> TokenStre
         // One-way methods emit no response: no `WireEvent`, no arm.
         .filter(|m| !m.oneway)
         .map(|m| {
-            let fn_name_str = m.fn_name.to_string();
+            let fn_name_str = m.wire_name.clone();
             let ok_type = &m.ok_type;
             let err_type = &m.err_type;
 
@@ -251,7 +253,7 @@ pub fn gen_json_invoker_impl(input: &JsonGenInput<'_>) -> TokenStream {
     let method_infos: Vec<TokenStream> = methods
         .iter()
         .map(|method| {
-            let name = method.fn_name.to_string();
+            let name = method.wire_name.clone();
             let args: Vec<TokenStream> = method
                 .arg_names
                 .iter()
@@ -365,7 +367,8 @@ fn compact_type_name(ty: &Type) -> String {
 /// own terminal event.
 fn gen_invoker_call_helper(method: &RpcMethod) -> TokenStream {
     let fn_name = &method.fn_name;
-    let fn_name_str = fn_name.to_string();
+    // The exposed name: what the JSON caller sends and what the error names.
+    let fn_name_str = method.wire_name.clone();
     let helper = call_helper_name(method);
     let arg_names = &method.arg_names;
     let extraction = gen_arg_extraction(&fn_name_str, arg_names, &method.arg_types);
@@ -428,8 +431,8 @@ fn gen_invoker_call_helper(method: &RpcMethod) -> TokenStream {
 /// [`gen_invoker_call_helper`]. A one-way method has no stream: it reports the
 /// `Accepted` event and completes.
 fn gen_invoker_stream_helper(method: &RpcMethod) -> TokenStream {
-    let fn_name = &method.fn_name;
-    let fn_name_str = fn_name.to_string();
+    // The exposed name: what the JSON caller sends and what the error names.
+    let fn_name_str = method.wire_name.clone();
     let helper = stream_helper_name(method);
     let call_helper = call_helper_name(method);
     let doc = format!(
@@ -468,7 +471,7 @@ fn gen_invoker_stream_helper(method: &RpcMethod) -> TokenStream {
 
 /// Builds one `invoke_json_stream` match arm.
 fn gen_invoker_stream_arm(method: &RpcMethod) -> TokenStream {
-    let fn_name_str = method.fn_name.to_string();
+    let fn_name_str = method.wire_name.clone();
     let helper = stream_helper_name(method);
 
     quote! {
@@ -571,7 +574,8 @@ pub fn gen_json_provider_method(
     method: &RpcMethod,
     no_tracing: bool,
 ) -> TokenStream {
-    let method_name_str = method.fn_name.to_string();
+    // The exposed name labels the span; the transport routes on the id.
+    let method_name_str = method.wire_name.clone();
     // The model computed the wire id once; the name stays for the span.
     let method_id = method.method_id;
 

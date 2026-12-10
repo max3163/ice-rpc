@@ -366,7 +366,15 @@ fn validate_name(kind: NameKind, name: &str, span: Span) -> syn::Result<()> {
 pub struct RpcMethod {
     /// Method name, as written in the trait.
     pub fn_name: Ident,
-    /// Identifier of the method on the wire (FNV-1a of [`fn_name`](Self::fn_name)).
+    /// Name exposed as the method's key on the wire and in the JSON surface.
+    ///
+    /// Defaults to [`fn_name`](Self::fn_name); `#[name("…")]` overrides it so a
+    /// service can follow another naming convention (`PascalCase`, a name with
+    /// digits, …) without renaming the Rust method. The wire id is the FNV-1a of
+    /// this string, and the JSON and monitoring surfaces dispatch on it, so it is
+    /// the contract a caller sees.
+    pub wire_name: String,
+    /// Identifier of the method on the wire (FNV-1a of [`wire_name`](Self::wire_name)).
     ///
     /// Computed **once**, while the model is read, so every generator emits the
     /// same 4-byte constant and the collision check can compare values instead of
@@ -425,6 +433,63 @@ pub struct ServiceModel {
     pub methods: Vec<RpcMethod>,
 }
 
+/// Reads the optional `#[name("…")]` override of a method's exposed name.
+///
+/// Accepts both the list form (`#[name("GetName")]`) and the name-value form
+/// (`#[name = "GetName"]`). Returns `None` when the attribute is absent, so the
+/// caller falls back to the Rust method name. The attribute is consumed here and
+/// stripped from the trait before it is re-emitted (see
+/// [`strip_method_name_attrs`](crate::strip_method_name_attrs)), so the compiler
+/// never sees it.
+fn read_wire_name(method: &syn::TraitItemFn) -> syn::Result<Option<String>> {
+    let mut found: Option<String> = None;
+    for attr in &method.attrs {
+        if !attr.path().is_ident("name") {
+            continue;
+        }
+        let lit: LitStr = match &attr.meta {
+            syn::Meta::List(list) => syn::parse2(list.tokens.clone()).map_err(|_| {
+                syn::Error::new_spanned(
+                    attr,
+                    "expected `#[name(\"MethodName\")]` with a single string literal",
+                )
+            })?,
+            syn::Meta::NameValue(name_value) => match &name_value.value {
+                syn::Expr::Lit(syn::ExprLit {
+                    lit: syn::Lit::Str(lit),
+                    ..
+                }) => lit.clone(),
+                _ => {
+                    return Err(syn::Error::new_spanned(
+                        attr,
+                        "expected `#[name = \"MethodName\"]` with a string literal",
+                    ));
+                }
+            },
+            syn::Meta::Path(_) => {
+                return Err(syn::Error::new_spanned(
+                    attr,
+                    "expected `#[name(\"MethodName\")]` on the method",
+                ));
+            }
+        };
+        if lit.value().is_empty() {
+            return Err(syn::Error::new_spanned(
+                attr,
+                "method name must not be empty",
+            ));
+        }
+        if found.is_some() {
+            return Err(syn::Error::new_spanned(
+                attr,
+                "duplicate `#[name(..)]` attribute on the same method",
+            ));
+        }
+        found = Some(lit.value());
+    }
+    Ok(found)
+}
+
 impl ServiceModel {
     /// Reads and validates the annotated trait.
     ///
@@ -466,6 +531,26 @@ impl ServiceModel {
             })
             .collect::<syn::Result<Vec<_>>>()?;
 
+        // A duplicated exposed name is the same key spelled twice: the JSON
+        // surface and the monitoring decoder would keep the last arm, making one
+        // method unreachable. Report it here, where both Rust methods are still
+        // known, rather than as an opaque id collision below.
+        for (index, method) in methods.iter().enumerate() {
+            if let Some(previous) = methods[..index]
+                .iter()
+                .find(|earlier| earlier.wire_name == method.wire_name)
+            {
+                return Err(syn::Error::new(
+                    method.fn_name.span(),
+                    format!(
+                        "duplicate method name '{}': '{}' and '{}' expose the same \
+                         key; give one of them a distinct `#[name(..)]`",
+                        method.wire_name, previous.fn_name, method.fn_name
+                    ),
+                ));
+            }
+        }
+
         // Two distinct names can hash to the same 4-byte id, and the wire has no
         // second field to tell them apart: the dispatcher would silently keep the
         // last handler registered and the other method would become unreachable.
@@ -484,7 +569,7 @@ impl ServiceModel {
                 format!(
                     "method id collision: '{}' and '{}' both hash to {:#010x}; \
                      rename one of them",
-                    previous.fn_name, method.fn_name, method.method_id
+                    previous.wire_name, method.wire_name, method.method_id
                 ),
             ));
         }
@@ -512,11 +597,15 @@ impl ServiceModel {
     /// Reads one method: name, arguments and return types.
     fn read_method(method: &syn::TraitItemFn) -> syn::Result<RpcMethod> {
         let fn_name = method.sig.ident.clone();
-        // No length limit: the wire carries the id, not the name. The id is
-        // computed here, once, so every generator and the collision check below
-        // read the same value.
         let fn_name_str = fn_name.to_string();
-        let method_id = method_id_of(&fn_name_str);
+        // The exposed name defaults to the Rust method name; `#[name("…")]`
+        // overrides it so a service can follow another naming convention on the
+        // wire and in the JSON surface without renaming the method.
+        let wire_name = read_wire_name(method)?.unwrap_or_else(|| fn_name_str.clone());
+        // No length limit: the wire carries the id, not the name. The id hashes
+        // the exposed name and is computed here, once, so every generator and the
+        // collision check below read the same value.
+        let method_id = method_id_of(&wire_name);
 
         let mut arg_names = Vec::new();
         let mut arg_types = Vec::new();
@@ -558,6 +647,7 @@ impl ServiceModel {
         Ok(RpcMethod {
             var_name: Ident::new(&g_variant_name(&fn_name_str), fn_name.span()),
             fn_name,
+            wire_name,
             method_id,
             arg_names,
             arg_types,
@@ -699,6 +789,91 @@ mod tests {
         assert_eq!(method.arg_types.len(), 2);
         assert_eq!(method.ok_type.to_token_stream_string(), "i32");
         assert_eq!(method.err_type.to_token_stream_string(), "MyError");
+    }
+
+    #[test]
+    fn the_exposed_name_defaults_to_the_rust_method_name() {
+        let model = model(
+            quote! {},
+            quote! {
+                trait Db {
+                    async fn get_age(&self) -> Observable<i32, MyError>;
+                }
+            },
+        );
+        assert_eq!(model.methods[0].wire_name, "get_age");
+        assert_eq!(model.methods[0].method_id, method_id_of("get_age"));
+    }
+
+    #[test]
+    fn a_name_attribute_overrides_the_exposed_name() {
+        let model = model(
+            quote! {},
+            quote! {
+                trait Db {
+                    #[name("GetAgeV2")]
+                    async fn get_age(&self) -> Observable<i32, MyError>;
+                }
+            },
+        );
+        let method = &model.methods[0];
+        // The Rust name is untouched: the variant still derives from `get_age`.
+        assert_eq!(method.fn_name.to_string(), "get_age");
+        assert_eq!(method.var_name.to_string(), "GetAge");
+        assert_eq!(method.wire_name, "GetAgeV2");
+        // The wire id follows the exposed name, not the Rust one.
+        assert_eq!(method.method_id, method_id_of("GetAgeV2"));
+        assert_ne!(method.method_id, method_id_of("get_age"));
+    }
+
+    #[test]
+    fn the_name_value_form_is_accepted() {
+        let model = model(
+            quote! {},
+            quote! {
+                trait Db {
+                    #[name = "Read2"]
+                    async fn read(&self) -> Observable<i32, MyError>;
+                }
+            },
+        );
+        assert_eq!(model.methods[0].wire_name, "Read2");
+    }
+
+    #[test]
+    fn a_duplicate_exposed_name_is_refused() {
+        let attr: ServiceAttr = syn::parse2(quote! {}).expect("attribute should parse");
+        let item: ItemTrait = syn::parse2(quote! {
+            trait Db {
+                #[name("Same")]
+                async fn first(&self) -> Observable<i32, E>;
+                #[name("Same")]
+                async fn second(&self) -> Observable<i32, E>;
+            }
+        })
+        .expect("trait should parse");
+        let err = match ServiceModel::read(&attr, &item) {
+            Ok(_) => panic!("two methods exposing the same name must be refused"),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("duplicate method name"), "{err}");
+    }
+
+    #[test]
+    fn an_empty_name_is_refused() {
+        let attr: ServiceAttr = syn::parse2(quote! {}).expect("attribute should parse");
+        let item: ItemTrait = syn::parse2(quote! {
+            trait Db {
+                #[name("")]
+                async fn read(&self) -> Observable<i32, E>;
+            }
+        })
+        .expect("trait should parse");
+        let err = match ServiceModel::read(&attr, &item) {
+            Ok(_) => panic!("an empty exposed name must be refused"),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("must not be empty"), "{err}");
     }
 
     #[test]

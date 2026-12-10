@@ -174,6 +174,10 @@ async function main() {
 main();
 ```
 
+`method` is the key `#[service]` exposes for the RPC method: its Rust name, or its
+`#[name("…")]` override when the declaration provides one. A service renamed on the
+Rust side therefore keeps its wire key, and vice versa.
+
 ### A provider — `provider.js`
 
 The business logic stays in JavaScript: the dispatcher is the only function the

@@ -162,7 +162,9 @@ let config = ChannelsGatewayConfig::new().with_fallback(ChannelsFallback::new(
 
 The service name comes from the generated proxy constant, so a rename cannot
 desynchronize the gateway from the declaration. The method name remains a string
-because the gateway only sees `name → factory` entries, not the proxy type.
+because the gateway only sees `name → factory` entries, not the proxy type; that
+string is the method's **exposed** name — its Rust name, or its `#[name("…")]`
+override when the declaration provides one.
 
 The service must be listed in the `name → factory` mapping passed to
 `gateway_handler` or `start_channels_server_with_config`. The example serves a

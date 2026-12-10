@@ -70,7 +70,8 @@ fn gen_registration(
     let var_name = &method.var_name;
     let arg_names = &method.arg_names;
     let arg_types = &method.arg_types;
-    let method_name_str = fn_name.to_string();
+    // The exposed name labels the span/log; the call still uses the Rust name.
+    let method_name_str = method.wire_name.clone();
     // The model computed it once; the name stays for the span and the log line.
     let method_id = method.method_id;
 

@@ -111,6 +111,27 @@ The macro does not bound the response wait: use the `Observable` operators
 (`timeout`, `take_until`) to bound the latency, or the silence between two values
 of a streaming response.
 
+## Method names
+
+By default a method is keyed by its Rust name. A `#[name("…")]` attribute on the
+method overrides that **exposed** name — the key used on the wire (its FNV-1a id)
+and in the JSON and monitoring surfaces — while the Rust method keeps its own
+name. This is how a service follows another naming convention (`PascalCase`, a
+versioned name carrying digits) without renaming the method:
+
+```rust,ignore
+#[service("ConfigService")]
+pub trait ConfigService: Send + Sync + 'static {
+    #[name("GetName")]
+    async fn get(&self, key: String) -> Observable<String, ConfigError>;
+}
+```
+
+The Rust method stays `get`; a JSON caller uses
+`callService("ConfigService", "GetName", …)`. Both `#[name("…")]` and
+`#[name = "…"]` are accepted. Two methods of one service must not expose the same
+name.
+
 ## Validation
 
 At expansion time, the macro validates:
@@ -119,7 +140,7 @@ At expansion time, the macro validates:
 - the same rules for a `group` given as a literal. A `group` given as a constant path
   is checked during constant evaluation, so an invalid shared name fails the build
   too — just from the `const` item the macro emits rather than from the expansion;
-- method name length (`<= 64` characters);
+- the exposed method name: at most one `#[name(..)]` per method, never empty, and no two methods of a service exposing the same name (a duplicate key would be a compile-time error, caught before the ids are hashed);
 - service name uniqueness (a duplicate logical name in the same binary is a compile-time error).
 
 ## Requirements

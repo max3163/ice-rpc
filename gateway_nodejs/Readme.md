@@ -162,8 +162,10 @@ several turns of the event loop.
 ## Consuming a service
 
 Nothing to declare: the consumer proxy is created on demand, and the methods it
-answers to are the ones `#[service]` generated for the service. The **services**
-this gateway serves are the ones listed in [`src/lib.rs`](src/lib.rs:31), through
+answers to are the ones `#[service]` generated for the service — each keyed by its
+Rust name, or by its `#[name("…")]` override when the declaration provides one.
+The **services** this gateway serves are the ones listed in
+[`src/lib.rs`](src/lib.rs:31), through
 the `gateway!` macro — its own list, not `common`'s, so a process that maintains a
 subset says which subset, and the compiler checks each name against the generated
 proxies.

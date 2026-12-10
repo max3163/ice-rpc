@@ -240,3 +240,57 @@ fn test_group_accepts_a_shared_constant() {
     assert_eq!(SharedConstAProxy::GROUP, SHARED_CHANNEL);
     assert_eq!(SharedConstBProxy::GROUP, channel_names::DB);
 }
+
+// Test 13: `#[name(..)]` renames the exposed method key without renaming the
+// Rust method. The JSON surface (and the wire id) follow the override, which is
+// what lets a service adopt another naming convention — `PascalCase`, a name with
+// digits — while the Rust method keeps its idiomatic name.
+
+#[service("RenamedService")]
+#[async_trait::async_trait]
+pub trait RenamedService: Send + Sync + 'static {
+    /// Renamed to `PascalCase` on the wire and in the JSON surface.
+    #[name("GetName")]
+    async fn get_name(&self, key: String) -> Observable<String, String>;
+
+    /// A versioned name carrying digits, still `read_v2` in Rust.
+    #[name("read_v2_0")]
+    async fn read_v2(&self) -> Observable<i32, String>;
+}
+
+/// The trait keeps its Rust method names, which is what `dyn Trait` and the
+/// provider call through.
+struct RenamedImpl;
+
+#[async_trait::async_trait]
+impl RenamedService for RenamedImpl {
+    async fn get_name(&self, key: String) -> Observable<String, String> {
+        ice_rpc::Observable::from_events([ice_rpc::Event::Next(key), ice_rpc::Event::Complete])
+    }
+
+    async fn read_v2(&self) -> Observable<i32, String> {
+        ice_rpc::Observable::from_events([ice_rpc::Event::Next(2), ice_rpc::Event::Complete])
+    }
+}
+
+#[test]
+fn test_name_attribute_renames_the_json_surface() {
+    use ice_rpc::codegen::JsonInvoker;
+
+    let proxy = RenamedServiceProxy::consume();
+    let names: Vec<&str> = proxy.methods().iter().map(|method| method.name).collect();
+    assert_eq!(
+        names,
+        vec!["GetName", "read_v2_0"],
+        "the JSON surface must expose the `#[name(..)]` keys"
+    );
+
+    // The Rust methods keep their names: the proxy still implements the trait,
+    // which is what lets it stand in for the implementation.
+    fn _trait_shape(service: &dyn RenamedService) {
+        std::mem::drop(service.get_name(String::new()));
+        std::mem::drop(service.read_v2());
+    }
+    let _ = &proxy;
+    let _ = RenamedImpl;
+}

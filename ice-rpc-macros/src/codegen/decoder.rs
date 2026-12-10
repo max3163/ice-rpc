@@ -117,7 +117,9 @@ pub fn gen_decoder(input: &DecoderGenInput<'_>) -> TokenStream {
 
     for method in methods.iter() {
         let var_name = &method.var_name;
-        let method_name = method.fn_name.to_string();
+        // The wire and the monitor resolve an id back to the *exposed* name, so
+        // the table must key on it too when `#[name(..)]` renamed the method.
+        let method_name = method.wire_name.clone();
         let method_lit = LitStr::new(&method_name, var_name.span());
         let arg_names = &method.arg_names;
         // The generated `method_name` takes the wire id in an argument that is
@@ -131,8 +133,10 @@ pub fn gen_decoder(input: &DecoderGenInput<'_>) -> TokenStream {
             }
         });
 
-        // `method(arg=…)`, each argument rendered by `render_value!`.
-        let mut format = method_name;
+        // `method(arg=…)`, each argument rendered by `render_value!`. Braces in
+        // the exposed name are escaped so the generated `write!` format stays
+        // valid whatever `#[name(..)]` chose.
+        let mut format = method_name.replace('{', "{{").replace('}', "}}");
         format.push('(');
         for (index, arg) in arg_names.iter().enumerate() {
             if index > 0 {

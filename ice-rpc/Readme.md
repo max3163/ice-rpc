@@ -223,6 +223,22 @@ pub trait MyService {
 }
 ```
 
+A method is keyed by its Rust name. A `#[name("…")]` attribute on the method
+overrides that exposed key on the wire and in the JSON and monitoring surfaces,
+without renaming the Rust method:
+
+```rust,ignore
+#[service("ConfigService")]
+pub trait ConfigService {
+    #[name("GetName")]
+    async fn get(&self, key: String) -> Observable<String, ConfigError>;
+}
+```
+
+JSON callers then use `callService("ConfigService", "GetName", …)` while the Rust
+method stays `get`. Both `#[name("…")]` and `#[name = "…"]` are accepted, and two
+methods of one service must not expose the same name.
+
 ### 2. The provider
 
 `#[ice_rpc::main(tokio)]` owns the bootstrap (init + runtime) and the clean

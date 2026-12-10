@@ -90,6 +90,22 @@ use crate::codegen::{
 /// fail the build instead of the first iceoryx2 call. The resolved name stays
 /// reachable as `{Trait}Proxy::GROUP`.
 ///
+/// # Naming a method
+///
+/// By default a method is keyed by its Rust name (the `get` of `async fn get`).
+/// A `#[name("…")]` attribute on the method overrides that key:
+///
+/// ```ignore
+/// #[name("GetName")]
+/// async fn get(&self, key: String) -> Observable<String, ConfigError>;
+/// ```
+///
+/// The override drives the wire id (FNV-1a of the new name), the JSON surface
+/// (`callService(service, "GetName", …)`) and the monitoring decoder, while the
+/// Rust method keeps its own name. It is how a service follows another naming
+/// convention (`PascalCase`, a versioned name carrying digits) without renaming
+/// the method. Two methods of one service must not expose the same name.
+///
 /// # The return type decides the kind of call
 ///
 /// - `async fn f(..) -> Observable<T, E>` is a **request/response** method: the
@@ -157,14 +173,18 @@ fn expand_service_with(
         Err(e) => return e.to_compile_error(),
     };
 
-    inject_trait_requirements(&mut input_trait);
-
     // Read and validated once by the model; every generator works from it, so none
-    // can accept a signature another one refused.
+    // can accept a signature another one refused. This runs before the trait is
+    // rewritten, because the model consumes the per-method `#[name(..)]` override.
     let model = match ServiceModel::read(&service_attr, &input_trait) {
         Ok(model) => model,
         Err(e) => return e.to_compile_error(),
     };
+
+    inject_trait_requirements(&mut input_trait);
+    // The override is consumed; leaving it would reach the compiler as an unknown
+    // attribute once the trait is re-emitted.
+    strip_method_name_attrs(&mut input_trait);
 
     // Whether every method gets a synchronous twin, on client and proxy.
     let blocking = service_attr.blocking;
@@ -217,7 +237,9 @@ fn expand_service_with(
     // method the transport routes nameless to the observer, and only a build-time
     // check can catch it before that happens in production.
     let method_id_checks = model.methods.iter().map(|method| {
-        let name = LitStr::new(&method.fn_name.to_string(), method.fn_name.span());
+        // The id hashes the exposed name, so the assertion must use the same
+        // string `#[name(..)]` may have changed.
+        let name = LitStr::new(&method.wire_name, method.fn_name.span());
         let id = method.method_id;
         let message = LitStr::new(
             &format!(
@@ -477,6 +499,20 @@ fn inject_trait_requirements(input_trait: &mut ItemTrait) {
     for required in [quote!(Send), quote!(Sync), quote!('static)] {
         if !present.contains(&required.to_string()) {
             input_trait.supertraits.push(syn::parse_quote!(#required));
+        }
+    }
+}
+
+/// Removes the per-method `#[name(..)]` overrides from a trait before it is
+/// re-emitted.
+///
+/// `#[name("…")]` is consumed by [`ServiceModel::read`] to choose the exposed
+/// name; it is not a real Rust attribute, so it must not reach the compiler once
+/// the trait is re-emitted. Only methods are visited: the override lives there.
+pub(crate) fn strip_method_name_attrs(input_trait: &mut ItemTrait) {
+    for item in &mut input_trait.items {
+        if let syn::TraitItem::Fn(method) = item {
+            method.attrs.retain(|attr| !attr.path().is_ident("name"));
         }
     }
 }

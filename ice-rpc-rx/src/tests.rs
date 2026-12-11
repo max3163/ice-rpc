@@ -88,6 +88,7 @@ fn every_rpc_error() -> Vec<RpcError> {
             expected: 2,
             actual: 1,
         },
+        RpcError::Unauthorized("denied".to_string()),
     ]
 }
 
@@ -102,7 +103,8 @@ fn retryable_by_hand(error: &RpcError) -> bool {
         | RpcError::ProtocolMismatch(_)
         | RpcError::UnknownMethod(_)
         | RpcError::UnknownService(_)
-        | RpcError::IncompatibleVersion { .. } => false,
+        | RpcError::IncompatibleVersion { .. }
+        | RpcError::Unauthorized(_) => false,
     }
 }
 

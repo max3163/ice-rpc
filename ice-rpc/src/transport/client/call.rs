@@ -2,13 +2,14 @@
 
 use std::cell::Cell;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use iceoryx2::prelude::*;
 use rkyv::api::high::to_bytes_in;
 use rkyv::util::AlignedVec;
 
+use crate::interceptor::{self, CallInfo, CallOutcome};
 use crate::sync::lock;
 use crate::types::{
     Event, EventKind, MethodId, Observable, ObservableError, RpcError, RpcHeader, Sender,
@@ -39,6 +40,11 @@ struct CallState<T, E> {
     ports: Arc<ConsumerPorts>,
     /// Header of the request, for the correlation id and the Cancel.
     header: RpcHeader,
+    /// What the client interceptor learns about this call, kept for `after`.
+    info: CallInfo,
+    /// Whether a **successful** terminal (`Complete`) was delivered. A terminal
+    /// error leaves it `false`, so `after` can tell a clean end from a failed one.
+    succeeded: AtomicBool,
 }
 
 impl<T, E> CallState<T, E> {
@@ -75,6 +81,14 @@ where
                 // `Complete` and the call is over there.
                 let terminal = wire.is_terminal();
                 let (event, follow_up) = normalize_wire_event(wire);
+                // Record the outcome before the stream can observe the terminal and
+                // drop, so the cleanup reads a settled flag. Success is the wire
+                // kind, not the first normalized event: a one-value success travels
+                // as `CompleteWith`, which normalizes to `Next` + `Complete`.
+                if terminal {
+                    self.succeeded
+                        .store(kind == EventKind::Complete, Ordering::Relaxed);
+                }
                 if self.tx.try_send_event(event).is_err() {
                     self.release();
                     return;
@@ -120,6 +134,12 @@ where
         if !terminated && in_flight {
             publish_cancel(&self.ports, &self.header);
         }
+        if let Some(interceptor) = interceptor::client() {
+            // `terminated` only says a terminal was seen; the flag says it was a
+            // successful `Complete` rather than an error or an abandoned call.
+            let ok = terminated && self.succeeded.load(Ordering::Relaxed);
+            interceptor.after(&self.info, &CallOutcome { ok });
+        }
     }
 }
 
@@ -152,7 +172,11 @@ struct PendingCall<T, E> {
 impl<T, E> Drop for PendingCall<T, E> {
     fn drop(&mut self) {
         if self.armed {
+            self.armed = false;
             release_handler(&self.ports, &self.header.correlation_id);
+            if let Some(interceptor) = interceptor::client() {
+                interceptor.after(&self.state.info, &CallOutcome { ok: false });
+            }
         }
     }
 }
@@ -174,6 +198,9 @@ where
         if self.armed {
             self.armed = false;
             release_handler(&self.ports, &self.header.correlation_id);
+            if let Some(interceptor) = interceptor::client() {
+                interceptor.after(&self.state.info, &CallOutcome { ok: false });
+            }
         }
     }
 
@@ -228,6 +255,17 @@ where
         .with_trace(trace)
         .with_span_id(trace.parent_span_id)
         .with_seq(ports.seq.fetch_add(1, Ordering::Relaxed));
+
+    // The client hook runs before the handler is registered and before anything is
+    // published: a refusal never reaches the bus, and the caller gets the error.
+    let info = CallInfo::client(&header);
+    if let Some(interceptor) = interceptor::client()
+        && let Err(error) = interceptor.before(&info)
+    {
+        interceptor.after(&info, &CallOutcome { ok: false });
+        return Err(error);
+    }
+
     let cid = header.correlation_id;
     let (tx, rx) = unbounded_channel::<T, E>();
 
@@ -238,6 +276,8 @@ where
         tx,
         ports: Arc::clone(&ports),
         header,
+        info,
+        succeeded: AtomicBool::new(false),
     });
     let handler: Arc<dyn ResponseHandler> = state.clone();
     lock(&ports.handlers).insert(cid, handler);
@@ -330,13 +370,34 @@ pub fn send_one_way(
         .with_span_id(trace.parent_span_id)
         .with_seq(ports.seq.fetch_add(1, Ordering::Relaxed));
 
-    let delivered = publish_one_way(&ports.publisher, &ports.request_service, header, payload)?;
+    let info = CallInfo::client(&header);
+    if let Some(interceptor) = interceptor::client()
+        && let Err(error) = interceptor.before(&info)
+    {
+        interceptor.after(&info, &CallOutcome { ok: false });
+        return Err(error);
+    }
+
+    let delivered = match publish_one_way(&ports.publisher, &ports.request_service, header, payload)
+    {
+        Ok(delivered) => delivered,
+        Err(error) => {
+            if let Some(interceptor) = interceptor::client() {
+                interceptor.after(&info, &CallOutcome { ok: false });
+            }
+            return Err(error);
+        }
+    };
 
     // Only a delivered sample has a provider to wake.
     if delivered && ports.last_request_notify.should_notify() {
         let _ = ports
             .request_notifier
             .notify_with_custom_event_id(EventId::new(0));
+    }
+
+    if let Some(interceptor) = interceptor::client() {
+        interceptor.after(&info, &CallOutcome { ok: delivered });
     }
 
     Ok(delivered)

@@ -520,6 +520,26 @@ One cached publisher and one dispatch thread per **channel**:
 (the service name is); it is used to attribute a live iceoryx2 node to its
 process.
 
+### 4.7. Interceptors (optional)
+
+A single `Interceptor` trait provides the middleware seam for authentication,
+authorization, rate limiting, logging and metrics, on **both** sides of the wire:
+
+- `before(&CallInfo) -> Result<(), RpcError>` runs before the request is decoded
+  (server) or published (client). An `Err` rejects the call at once — the server
+  answers without decoding or invoking the method, the client never reaches the
+  bus. See `RpcError::Unauthorized`.
+- `after(&CallInfo, &CallOutcome)` runs **exactly once** per call, with
+  `outcome.ok` telling a clean completion from an error or an abandoned call.
+
+Hooks are installed once per process (`set_server_interceptor` /
+`set_client_interceptor`) and cost nothing when absent: one `OnceLock` load and a
+branch per call. They run on the dispatch thread and must stay non-blocking. The
+zero-copy header carries no free-form metadata, so a hook sees the service and
+method ids (and names on the server) but no user tokens — cross-process identity
+belongs at the Node.js / HTTP gateway. Direct (in-process) calls bypass the
+transport and are not intercepted. Full guide: `ice-rpc/Readme.md`.
+
 ---
 
 ## 5. Payload encoding

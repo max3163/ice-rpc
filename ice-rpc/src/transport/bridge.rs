@@ -389,6 +389,24 @@ pub fn emit_rpc_error(err: RpcError, emitter: &mut dyn ResponseEmitter) -> bool 
     }
 }
 
+/// Answers a request rejected by an interceptor, **before** its payload is decoded.
+///
+/// Same framing as [`reject_undecodable`] — a bare [`RpcError`] labelled
+/// [`EventKind::RpcError`] — but the error is the interceptor's own refusal and no
+/// decode ran, so a rate-limited or unauthorized call costs no payload work.
+#[cold]
+#[inline(never)]
+pub fn reject_with(
+    service: &'static str,
+    method: &'static str,
+    err: RpcError,
+    mut emitter: OwnedEmitter,
+) -> BoxResponseFuture {
+    log::warn!("[interceptor] '{service}::{method}' rejected: {err}");
+    let _ = emit_rpc_error(err, &mut *emitter);
+    Box::pin(async {})
+}
+
 /// Why a request could not be decoded, for [`reject_undecodable`].
 ///
 /// Owned rather than borrowing: the decoding runs in a closure, and a reference

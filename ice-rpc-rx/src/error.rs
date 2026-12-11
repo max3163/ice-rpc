@@ -37,6 +37,12 @@ pub enum RpcError {
         /// Interface version the request asked for.
         actual: u16,
     },
+    /// A call rejected by an interceptor before it was served.
+    ///
+    /// Carries the interceptor's reason (authentication, authorization, rate
+    /// limiting, a closed circuit…). Like the other deterministic rejections, it
+    /// is not retryable: retrying changes nothing until the policy changes.
+    Unauthorized(String),
 }
 
 impl RpcError {
@@ -71,6 +77,7 @@ impl std::fmt::Display for RpcError {
                 f,
                 "RPC error: incompatible service version: provider is v{expected}, requested v{actual}"
             ),
+            RpcError::Unauthorized(message) => write!(f, "RPC error: rejected: {message}"),
         }
     }
 }

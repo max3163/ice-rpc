@@ -648,6 +648,71 @@ match sink.push(batch) {
   `{"status":"accepted","delivered":…}`; over the Node.js bridge a call that asks
   for a result fails with `E_ONE_WAY`, because no result can ever exist.
 
+## Interceptors (optional)
+
+A single, small seam for **authentication, authorization, rate limiting, logging
+and metrics**, without touching the generated code or the wire:
+
+```rust,ignore
+use std::sync::Arc;
+use ice_rpc::interceptor::{Interceptor, CallInfo, CallOutcome, set_server_interceptor};
+
+struct Authz;
+
+impl Interceptor for Authz {
+    fn before(&self, call: &CallInfo) -> Result<(), ice_rpc::RpcError> {
+        if call.method == "drop_table" {
+            return Err(ice_rpc::RpcError::Unauthorized("admin only".into()));
+        }
+        Ok(())
+    }
+
+    fn after(&self, call: &CallInfo, outcome: &CallOutcome) {
+        log::info!("{}::{} ok={}", call.service, call.method, outcome.ok);
+    }
+}
+
+// Once per process, like the other registries.
+let _ = set_server_interceptor(Arc::new(Authz));
+```
+
+- **One trait, two default no-op methods.** An authenticator only implements
+  `before`; a metrics recorder only `after`. Installed once per process for the
+  **server** (`set_server_interceptor`) and for the **client**
+  (`set_client_interceptor`).
+- **`before` runs before the payload is decoded** (server) or published
+  (client). Returning an `Err` rejects the call with that `RpcError` — on the
+  server the provider answers **without decoding and without invoking the
+  method**, which is the cheap path for authn/authz and rate limiting; on the
+  client nothing reaches the bus and the caller gets the error directly.
+- **`after` runs exactly once per call**, with `outcome.ok == true` for a
+  successful completion and `false` for an error or an abandoned call (a dropped
+  stream, a timeout, a cancelled task).
+- **What the hook sees** — `CallInfo`: `side`, `service`/`method` names (always
+  on the server, where the generated handler carries them as constants; empty on
+  the low-level client entry point that only has ids), `service_id`,
+  `method_id`, `correlation_id`, and the request emission timestamp.
+- **What it cannot do.** The zero-copy header has no free-form metadata, so the
+  hook sees **no user tokens**. Authentication that needs an identity beyond the
+  local process belongs at the network boundary (the Node.js / HTTP gateway).
+  Each hook is local to its process.
+- **Threading.** The server hooks run on the channel's dispatch thread (the
+  synchronous part of the handler): they must be **cheap and non-blocking** — an
+  in-memory check, an atomic counter, a read-lock lookup. A blocking
+  authentication (a database, a network call) would serialize the whole channel.
+- **Direct (in-process) calls are not intercepted.** A `Local` proxy and the
+  direct-call mode bypass the transport entirely, so they never reach the hooks;
+  the seam guards what crosses a process boundary.
+- **Cost when unused.** With no interceptor installed (the default) the whole
+  mechanism is a single `OnceLock` load and a predictable branch per call: no
+  allocation, no dynamic dispatch. With one installed it is one virtual call in
+  `before` and one in `after` — never one per sample.
+
+The refusal travels like any other terminal: the caller observes
+`ObservableError::Technical(RpcError::Unauthorized(reason))` for a request/response
+call. `RpcError::Unauthorized` is **not retryable** — retrying changes nothing
+until the policy changes.
+
 ## Clean shutdown
 
 `#[ice_rpc::main]` shuts ice-rpc down for you, including on an early `return` or

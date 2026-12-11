@@ -16,7 +16,7 @@
 //! | Signal-handling flag | `lib.rs`, `AtomicBool` | — | `init` / `init_without_ctrl_c` | `waitset_signal_handling_mode` | not applicable |
 //! | Shared iceoryx2 node | `transport::node_slot`, [`Locked`] | — | first port creation | every port creation, observers | at shutdown, `transport::release_shared_node` |
 //! | In-flight response handlers | `transport::client`, map owned by the channel ports | correlation id | `native_call`, before publishing | response dispatch thread | on the terminal event of the call, or when the call is dropped |
-//! | Consumer ports per channel | `transport::client`, [`Locked`] | channel name | `consumer_ports` | `native_call` | never (one set per channel) |
+//! | Consumer ports per channel | `transport::client`, [`RwLocked`] | channel name | `consumer_ports` | `native_call` | never (one set per channel) |
 //! | Pending channels | `transport::server`, [`Locked`] | channel name | `register_native_service` | `start_registered_channels` | drained at the end of initialization |
 //! | Channels sealed flag | `transport::server`, `AtomicBool` | — | `start_registered_channels` | `register_native_service` | not applicable |
 //! | IPC cleanup resources | `shutdown`, [`Locked`] | — | `register_ipc_cleanup` | `clear_ipc_cleanup` | at shutdown |
@@ -28,18 +28,20 @@
 //! Two raw styles remain on purpose, because they carry no locking policy:
 //! `AtomicBool`/`AtomicU64` for flags and counters, and [`Global`] for values
 //! that are never mutated after creation. Everything shared and mutated goes
-//! through [`Locked`], which owns the single entry point to the mutex.
+//! through [`Locked`] (exclusive access) or [`RwLocked`] (read-heavy access),
+//! which own the single entry points to the mutex and the reader-writer lock.
 //!
 //! # Poisoning
 //!
-//! A poisoned lock is recovered by [`crate::sync::lock`], the single
-//! implementation of the policy: the guarded values are plain collections
-//! updated through short critical sections, so the original panic is what
-//! matters, not a second one raised while unwrapping.
+//! A poisoned lock is recovered by [`crate::sync::lock`], [`crate::sync::read`]
+//! and [`crate::sync::write`], the single implementation of the policy: the
+//! guarded values are plain collections updated through short critical sections,
+//! so the original panic is what matters, not a second one raised while
+//! unwrapping.
 
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 
-use crate::sync::lock;
+use crate::sync::{lock, read, write};
 
 /// A value initialized once and read for the rest of the process lifetime.
 ///
@@ -99,6 +101,43 @@ impl<T: Default> Locked<T> {
 }
 
 impl<T: Default> Default for Locked<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// A `T` shared between threads, created on first use, guarded by one `RwLock`.
+///
+/// The read-heavy twin of [`Locked`]: many concurrent readers, exclusive writers.
+/// Use it for a registry that is **read on the hot path** and written only on the
+/// rare path (a warm cache entry, a one-off creation), where a plain mutex would
+/// serialize every reader for nothing. The single entry points are
+/// [`RwLocked::with_read`] and [`RwLocked::with_write`], so the lock can never be
+/// held beyond the critical section and the poisoning policy stays in one place.
+pub struct RwLocked<T>(OnceLock<RwLock<T>>);
+
+impl<T: Default> RwLocked<T> {
+    /// Creates the cell; the value is built by the first access.
+    pub const fn new() -> Self {
+        Self(OnceLock::new())
+    }
+
+    /// Runs `f` on the protected value with a shared read lock.
+    pub fn with_read<R>(&self, f: impl FnOnce(&T) -> R) -> R {
+        let lock = self.0.get_or_init(|| RwLock::new(T::default()));
+        let guard = read(lock);
+        f(&guard)
+    }
+
+    /// Runs `f` on the protected value with an exclusive write lock.
+    pub fn with_write<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
+        let lock = self.0.get_or_init(|| RwLock::new(T::default()));
+        let mut guard = write(lock);
+        f(&mut guard)
+    }
+}
+
+impl<T: Default> Default for RwLocked<T> {
     fn default() -> Self {
         Self::new()
     }

@@ -276,6 +276,15 @@ harness = false
 name = "handler_handoff"
 harness = false
 
+# Prices the consumer-port cache hot path: the previous `Mutex<map -> Arc<ports>>`
+# shape against the current per-channel `Slot`+`OnceLock`, and against a candidate
+# `RwLock` map, single-threaded and contended. It is how a refactor of
+# `consumer_ports` is shown not to regress the per-call lookup. See
+# `benches/port_cache.rs`.
+[[bench]]
+name = "port_cache"
+harness = false
+
 # Prices realistic request shapes (scalar, text, record, blob, many strings,
 # table) across sizes, under three decoding strategies
 # (`current_copy_then_decode`, `in_place_decode`, `access_zero_alloc`). The

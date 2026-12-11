@@ -7,7 +7,8 @@ use std::time::Duration;
 
 use iceoryx2::prelude::PortFactory;
 
-use crate::global::Locked;
+use crate::global::{Locked, RwLocked};
+use crate::sync::lock;
 use crate::types::RpcError;
 
 use super::super::notify::Coalescer;
@@ -56,9 +57,26 @@ pub(super) struct ConsumerPorts {
 }
 
 /// Ports of the channels this process consumes, keyed by channel name.
-fn consumer_cache() -> &'static Locked<HashMap<String, Arc<ConsumerPorts>>> {
-    static CACHE: Locked<HashMap<String, Arc<ConsumerPorts>>> = Locked::new();
+///
+/// A reader-writer lock, not a mutex: the map is **read on the hot path** (once
+/// per call) and written only when a channel is opened for the first time, so a
+/// shared read lets concurrent callers — on the same or on different channels —
+/// look up their ports without serializing on each other.
+fn consumer_cache() -> &'static RwLocked<HashMap<String, Arc<ConsumerPorts>>> {
+    static CACHE: RwLocked<HashMap<String, Arc<ConsumerPorts>>> = RwLocked::new();
     &CACHE
+}
+
+/// One creation gate per channel, taken only on the slow path.
+///
+/// The gate is what keeps "open the ports and start the dispatcher" a single
+/// event per channel under a race, **without** holding the cache lock across a
+/// `retry_open` that may sleep for a second: a slow open of one channel no longer
+/// stalls every other channel. A failed open leaves the cache empty, so the next
+/// call retries instead of caching the failure.
+fn creation_gates() -> &'static Locked<HashMap<String, Arc<Mutex<()>>>> {
+    static GATES: Locked<HashMap<String, Arc<Mutex<()>>>> = Locked::new();
+    &GATES
 }
 
 /// Answers the provider liveness of `channel` from ports already opened here.
@@ -73,7 +91,7 @@ fn consumer_cache() -> &'static Locked<HashMap<String, Arc<ConsumerPorts>>> {
 /// subscribes to either direction, so a subscriber count would report a peer
 /// that can never answer.
 pub(in crate::transport) fn cached_provider_connected(channel: &str) -> Option<bool> {
-    consumer_cache().with(|cache| {
+    consumer_cache().with_read(|cache| {
         cache.get(channel).map(|ports| {
             ports
                 .response_service
@@ -91,7 +109,7 @@ pub(in crate::transport) fn cached_provider_connected(channel: &str) -> Option<b
 /// existed — would keep that service alive on the bus after its own exit. Called
 /// at shutdown, once the dispatch threads are joined.
 pub(in crate::transport) fn release_consumer_ports() -> usize {
-    consumer_cache().with(|cache| {
+    consumer_cache().with_write(|cache| {
         let count = cache.len();
         cache.clear();
         count
@@ -111,29 +129,47 @@ pub(super) fn provider_wait_timeout() -> Duration {
 /// starts the response dispatch thread.
 ///
 /// The ports are per channel, not per service: every service of a channel sends
-/// on the same request channel, routed by correlation id. The cache lock is held
-/// across the creation so a single set of ports is created under a race.
+/// on the same request channel, routed by correlation id. The hot path is a shared
+/// read of the cache — no `String` allocation, no creation gate — and creation is
+/// serialized **per channel** by a gate, never under the cache lock, so a slow
+/// (retrying) open of one channel cannot stall the others.
 pub(super) fn consumer_ports(channel: &str) -> Result<Arc<ConsumerPorts>, RpcError> {
-    // Held across creation so two threads never open the same channel twice.
-    consumer_cache().with(|cache| {
-        if let Some(ports) = cache.get(channel) {
-            return Ok(ports.clone());
-        }
-        // Transient open failures are retried; others return at once.
-        let ports = retry_open(
-            channel,
-            OPEN_RETRY_ATTEMPTS,
-            crate::global_cancel_token(),
-            || open_consumer_ports(channel),
-        )?;
-        cache.insert(channel.to_owned(), ports.clone());
-        Ok(ports)
-    })
+    // Fast path: a warm channel is one shared read and one `Arc` clone, exactly
+    // the cost of the old global mutex but without serializing concurrent readers.
+    if let Some(ports) = consumer_cache().with_read(|cache| cache.get(channel).cloned()) {
+        return Ok(ports);
+    }
+
+    // Slow path: one creator per channel, and the open runs outside the cache lock.
+    let gate = creation_gates().with(|gates| {
+        Arc::clone(
+            gates
+                .entry(channel.to_owned())
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
+    });
+    let _creator = lock(&gate);
+    // Another caller may have opened the channel while we waited for the gate.
+    if let Some(ports) = consumer_cache().with_read(|cache| cache.get(channel).cloned()) {
+        return Ok(ports);
+    }
+    // Transient open failures are retried; others return at once. A failure leaves
+    // the cache empty, so the next call retries rather than caching the failure.
+    let ports = retry_open(
+        channel,
+        OPEN_RETRY_ATTEMPTS,
+        crate::global_cancel_token(),
+        || open_consumer_ports(channel),
+    )?;
+    consumer_cache().with_write(|cache| {
+        cache.insert(channel.to_owned(), Arc::clone(&ports));
+    });
+    Ok(ports)
 }
 
 /// Opens the ports of `channel` and starts its response dispatch thread.
 ///
-/// Split from [`consumer_ports`] so the cache stays locked over the whole
+/// Split from [`consumer_ports`] so the per-channel creation gate covers the whole
 /// creation while this function remains a straight-line setup.
 fn open_consumer_ports(channel: &str) -> Result<Arc<ConsumerPorts>, RpcError> {
     let node = shared_node()?;

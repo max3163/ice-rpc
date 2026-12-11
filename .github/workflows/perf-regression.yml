@@ -1,0 +1,103 @@
+name: Performance regression
+
+# Interleaved A/B of the transport, PR head against the PR base commit.
+#
+# The comparison is always **paired on the same runner**: both revisions are built
+# and frozen under `target/ab/<variant>/`, then `scripts/bench-ab.sh` alternates the
+# two variants within each pass and flips their order every pass. This is what makes
+# the result usable on a noisy machine — the gate is on the **median of per-pass
+# ratios**, never on absolute req/s (which drift ±10-15 % between runs).
+#
+# On a shared GitHub-hosted runner this is a *coarse* gate (large regressions only).
+# For a strict gate, run this job on a pinned self-hosted runner and tighten
+# `FAIL_UNDER` / raise `PASSES`.
+
+on:
+  pull_request:
+    paths:
+      - "ice-rpc/**"
+      - "ice-rpc-rx/**"
+      - "examples/common/**"
+      - "scripts/bench-ab.sh"
+      - "scripts/bench-ab-report.mjs"
+      - ".github/workflows/perf-regression.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: perf-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Median of this many interleaved passes; more passes = tighter noise floor.
+  PASSES: "5"
+  WORKERS: "4"
+  REQUESTS: "2000"
+  # A case regresses when B/A (head/base) falls under this. The `db` witness case
+  # (unchanged code) never gates; a large drift there means "noisy runner".
+  FAIL_UNDER: "0.85"
+
+jobs:
+  ab:
+    name: A/B vs base (${{ github.event.pull_request.base.sha || 'HEAD~1' }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # The PR base commit must be present to build the baseline variant.
+          fetch-depth: 0
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build head variant
+        run: |
+          cargo build --release -p ice-rpc --example provider-app --example benchmark-app --features tokio
+          mkdir -p target/ab/head
+          cp target/release/examples/provider-app target/ab/head/
+          cp target/release/examples/benchmark-app target/ab/head/
+
+      - name: Build base variant
+        run: |
+          BASE="${{ github.event.pull_request.base.sha }}"
+          if [ -z "$BASE" ]; then BASE="HEAD~1"; fi
+          echo "baseline commit: $BASE"
+          git worktree add ../baseline "$BASE"
+          (
+            cd ../baseline
+            cargo build --release -p ice-rpc --example provider-app --example benchmark-app --features tokio
+            mkdir -p "$GITHUB_WORKSPACE/target/ab/base"
+            cp target/release/examples/provider-app "$GITHUB_WORKSPACE/target/ab/base/"
+            cp target/release/examples/benchmark-app "$GITHUB_WORKSPACE/target/ab/base/"
+          )
+
+      - name: Interleaved A/B (base = A, head = B)
+        run: |
+          A=base B=head PASSES="$PASSES" WORKERS="$WORKERS" REQUESTS="$REQUESTS" \
+            bash scripts/bench-ab.sh
+
+      - name: Report and gate
+        run: |
+          A=base B=head FAIL_UNDER="$FAIL_UNDER" \
+            node scripts/bench-ab-report.mjs target/ab/results 2>&1 | tee ab-report.txt
+          # `tee` masks node's exit code through the pipe; keep the gate explicit.
+          # The report prints "no regression" on success and "REGRESSION" lines on
+          # failure, so this both preserves node's verdict and fails the job.
+          grep -q "no regression" ab-report.txt
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: perf-ab-results
+          path: |
+            target/ab/results
+            ab-report.txt
+          if-no-files-found: warn

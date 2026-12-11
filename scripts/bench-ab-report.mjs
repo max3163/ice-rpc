@@ -16,6 +16,15 @@ import { join } from "node:path";
 const dir = process.argv[2] ?? "target/ab/results";
 const a = process.env.A ?? "c4";
 const b = process.env.B ?? "c5";
+// `FAIL_UNDER` turns the report into a gate: when set (e.g. 0.85), the process
+// exits non-zero if any non-witness case's median ratio `B/A` falls below it, or
+// if a pass had a success rate under 99 %. Unset (0) keeps the report purely
+// informational, which is the historical behaviour.
+const failUnder = Number(process.env.FAIL_UNDER ?? "0");
+// The witness runs unchanged code: a large drift there means the runner was noisy,
+// not that the change regressed. It is reported but never gates.
+const witness = new Set(["db"]);
+let failed = false;
 
 const median = (values) => {
   const sorted = [...values].sort((x, y) => x - y);
@@ -74,4 +83,22 @@ for (const name of cases) {
       `${median(bRps).toFixed(0).padStart(11)}  ${median(ratios).toFixed(3).padStart(6)}  ` +
       `${ratios.map((r) => r.toFixed(3)).join(" ")}${flag ? "   !" : ""}`,
   );
+
+  const ratio = median(ratios);
+  if (failUnder > 0 && !witness.has(name) && (ratio < failUnder || flag)) {
+    failed = true;
+    console.error(
+      `[bench-ab] REGRESSION ${name}: B/A = ${ratio.toFixed(3)} (< ${failUnder})` +
+        (flag ? " with a pass at < 99 % success" : ""),
+    );
+  }
+}
+
+if (failUnder > 0) {
+  if (failed) {
+    console.error(`[bench-ab] fail-under ${failUnder}: regression detected`);
+    process.exitCode = 1;
+  } else {
+    console.log(`[bench-ab] fail-under ${failUnder}: no regression`);
+  }
 }

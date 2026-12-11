@@ -6,6 +6,7 @@
 //! serialization belong to the transport.
 
 use std::pin::Pin;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 
 use crate::error::RpcError;
@@ -24,19 +25,42 @@ fn unterminated<T, E>() -> Event<T, E> {
     Event::Error(unterminated_error())
 }
 
-/// Action run when the transport stream of a call is dropped, told whether the
+/// Action run when a channel-backed [`Observable`] is dropped, told whether the
 /// stream had delivered a terminal event.
 ///
 /// The transport registers the release of its response handler here: an
-/// abandoned call (`timeout`, `take_until_token`, a dropped stream) must not leave the
-/// handler registered for the rest of the process lifetime.
+/// abandoned call (`timeout`, `take_until_token`, a dropped stream) must not leave
+/// the handler registered for the rest of the process lifetime.
 ///
 /// The flag is what tells an **abandoned** call from an **answered** one, and it
 /// is read where the answer is known for certain: the terminal travels through
 /// this very stream, so the flag cannot race with the handler that published it.
 /// The transport uses it to cancel a call remotely only when the caller really
 /// stopped listening.
-type Cleanup = Box<dyn FnOnce(bool) + Send>;
+///
+/// A trait rather than a boxed closure so a caller that already owns an `Arc`
+/// implementing it — the transport backs both the response handler and this
+/// cleanup with one shared state — attaches it without allocating a second box.
+#[doc(hidden)]
+pub trait CleanupAction: Send + Sync {
+    /// Runs the action once, when the stream is dropped.
+    fn cleanup(&self, terminated: bool);
+}
+
+/// Adapts a one-shot closure to a [`CleanupAction`].
+///
+/// The closure is taken under a mutex so the action runs at most once even if the
+/// field were ever touched twice; the stream only ever drops it once.
+struct OnceCleanup<F>(Mutex<Option<F>>);
+
+impl<F: FnOnce(bool) + Send> CleanupAction for OnceCleanup<F> {
+    fn cleanup(&self, terminated: bool) {
+        let taken = self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(action) = taken {
+            action(terminated);
+        }
+    }
+}
 
 pin_project_lite::pin_project! {
     /// Internal storage backing an [`Observable`].
@@ -50,7 +74,7 @@ pin_project_lite::pin_project! {
             #[pin]
             rx: async_channel::Receiver<Event<T, E>>,
             // Released with the stream, see `Observable::with_cleanup`.
-            _cleanup: Option<Cleanup>,
+            _cleanup: Option<Arc<dyn CleanupAction>>,
         },
         Inline {
             // Single-consumer queue: read through `&mut self` (see `recv`).
@@ -94,7 +118,7 @@ pin_project_lite::pin_project! {
             let terminated = *this.terminated;
             if let StreamInnerProj::Channel { _cleanup, .. } = this.inner.project()
                 && let Some(action) = _cleanup.take() {
-                    action(terminated);
+                    action.cleanup(terminated);
                 }
         }
     }
@@ -164,7 +188,20 @@ impl<T, E> Observable<T, E> {
     #[doc(hidden)]
     pub fn with_cleanup(mut self, cleanup: impl FnOnce(bool) + Send + 'static) -> Self {
         if let StreamInner::Channel { _cleanup, .. } = &mut self.inner {
-            *_cleanup = Some(Box::new(cleanup));
+            *_cleanup = Some(Arc::new(OnceCleanup(Mutex::new(Some(cleanup)))));
+        }
+        self
+    }
+
+    /// Attaches a shared cleanup action, **without** allocating a second one.
+    ///
+    /// The transport hands the same `Arc` here that it keeps as the response
+    /// handler, so one allocation backs both routing the response and releasing
+    /// the call. Ignored for an observable with no channel source.
+    #[doc(hidden)]
+    pub fn with_cleanup_action(mut self, action: Arc<dyn CleanupAction>) -> Self {
+        if let StreamInner::Channel { _cleanup, .. } = &mut self.inner {
+            *_cleanup = Some(action);
         }
         self
     }

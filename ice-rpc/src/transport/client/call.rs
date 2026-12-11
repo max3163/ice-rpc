@@ -11,17 +11,117 @@ use rkyv::util::AlignedVec;
 
 use crate::sync::lock;
 use crate::types::{
-    Event, EventKind, MethodId, Observable, ObservableError, RpcError, RpcHeader, ServiceRef,
-    WireEvent, normalize_wire_event, unbounded_channel,
+    Event, EventKind, MethodId, Observable, ObservableError, RpcError, RpcHeader, Sender,
+    ServiceRef, WireEvent, normalize_wire_event, unbounded_channel,
 };
 
 #[cfg(any(feature = "tokio", feature = "smol", feature = "rt-async"))]
 use super::super::publish::publish_until_deadline_async;
 use super::super::publish::{FirstAttempt, first_attempt, publish_one_way, publish_until_deadline};
 use super::super::{PAYLOAD_ALIGNMENT, REQUEST_SCRATCH_CAPACITY, WireDecode};
+use ice_rpc_rx::CleanupAction;
+
 use super::dispatch::{ResponseHandler, publish_cancel, release_handler};
 use super::outgoing_trace;
 use super::ports::{ConsumerPorts, consumer_ports, provider_wait_timeout};
+
+/// Shared state of one in-flight call.
+///
+/// One `Arc` backs **both** the response handler and the stream's drop cleanup: the
+/// handler table routes each response through it ([`ResponseHandler`]), and the
+/// stream releases the call through it when dropped ([`CleanupAction`]). Sharing a
+/// single allocation removes the second one a separate cleanup closure used to
+/// cost — a call now allocates the `Arc` and the channel, nothing more.
+struct CallState<T, E> {
+    /// Producer of the call's event stream.
+    tx: Sender<T, E>,
+    /// Ports of the channel: to release the handler and publish the Cancel.
+    ports: Arc<ConsumerPorts>,
+    /// Header of the request, for the correlation id and the Cancel.
+    header: RpcHeader,
+}
+
+impl<T, E> CallState<T, E> {
+    /// Releases the handler, returning whether the call was still in flight.
+    fn release(&self) -> bool {
+        release_handler(&self.ports, &self.header.correlation_id)
+    }
+}
+
+impl<T, E> CallState<T, E>
+where
+    T: Send + 'static,
+    E: Send + 'static,
+    WireEvent<T, E>: WireDecode,
+{
+    /// Routes one response sample to the call's stream.
+    fn deliver(&self, kind: EventKind, bytes: &[u8]) {
+        // A bare `RpcError`, decodable without naming `(T, E)`.
+        if kind == EventKind::RpcError {
+            let error = match super::super::decode_aligned::<RpcError>(bytes) {
+                Ok(err) => err,
+                Err(e) => super::super::transport_error("decode rpc error", e),
+            };
+            let _ = self
+                .tx
+                .try_send_event(Event::Error(ObservableError::Technical(error)));
+            self.release();
+            return;
+        }
+
+        match super::super::decode_aligned::<WireEvent<T, E>>(bytes) {
+            Ok(wire) => {
+                // Read on the wire event: a `CompleteWith` expands into `Next` +
+                // `Complete` and the call is over there.
+                let terminal = wire.is_terminal();
+                let (event, follow_up) = normalize_wire_event(wire);
+                if self.tx.try_send_event(event).is_err() {
+                    self.release();
+                    return;
+                }
+                if let Some(next) = follow_up {
+                    let _ = self.tx.try_send_event(next);
+                }
+                if terminal {
+                    self.release();
+                }
+            }
+            Err(e) => {
+                let _ = self
+                    .tx
+                    .try_send_event(Event::Error(ObservableError::Technical(
+                        super::super::transport_error("decode response", e),
+                    )));
+                self.release();
+            }
+        }
+    }
+}
+
+impl<T, E> ResponseHandler for CallState<T, E>
+where
+    T: Send + 'static,
+    E: Send + 'static,
+    WireEvent<T, E>: WireDecode,
+{
+    fn on_response(&self, kind: EventKind, bytes: &[u8]) {
+        self.deliver(kind, bytes);
+    }
+}
+
+impl<T, E> CleanupAction for CallState<T, E>
+where
+    T: Send + 'static,
+    E: Send + 'static,
+{
+    fn cleanup(&self, terminated: bool) {
+        // This drop is the last owner of the call.
+        let in_flight = self.release();
+        if !terminated && in_flight {
+            publish_cancel(&self.ports, &self.header);
+        }
+    }
+}
 
 /// A call whose response handler is registered and whose header is built, but
 /// that has **not** been published yet.
@@ -38,6 +138,8 @@ struct PendingCall<T, E> {
     deadline: Instant,
     /// Stream the caller receives once the request is out.
     stream: Option<Observable<T, E>>,
+    /// Shared state backing both the response handler and the stream cleanup.
+    state: Arc<CallState<T, E>>,
     /// Whether `Drop` still has to release the response handler.
     ///
     /// Every path that ends the call clears it, so the release happens exactly
@@ -62,7 +164,11 @@ impl<T, E> Drop for PendingCall<T, E> {
 /// an `await`, so the slow path hands the encoded request over by value.
 type AttemptedCall<T, E> = (PendingCall<T, E>, Option<Vec<u8>>);
 
-impl<T, E> PendingCall<T, E> {
+impl<T, E> PendingCall<T, E>
+where
+    T: Send + 'static,
+    E: Send + 'static,
+{
     /// Removes the response handler: this call will never be answered.
     fn release(&mut self) {
         if self.armed {
@@ -86,19 +192,14 @@ impl<T, E> PendingCall<T, E> {
             return Err(RpcError::Internal("call completed twice".into()));
         };
         let ports = Arc::clone(&self.ports);
-        let header = self.header;
         if ports.last_request_notify.should_notify() {
             let _ = ports
                 .request_notifier
                 .notify_with_custom_event_id(EventId::new(0));
         }
-        Ok(stream.with_cleanup(move |terminated| {
-            // This drop is the last owner of the call.
-            let in_flight = release_handler(&ports, &header.correlation_id);
-            if !terminated && in_flight {
-                publish_cancel(&ports, &header);
-            }
-        }))
+        // The same `Arc` routes the responses and releases the call: no second box.
+        let cleanup: Arc<dyn CleanupAction> = self.state.clone();
+        Ok(stream.with_cleanup_action(cleanup))
     }
 }
 
@@ -130,44 +231,15 @@ where
     let cid = header.correlation_id;
     let (tx, rx) = unbounded_channel::<T, E>();
 
-    let handler_ports = Arc::clone(&ports);
-    let handler: ResponseHandler = Arc::new(move |kind: EventKind, bytes: &[u8]| {
-        // A bare `RpcError`, decodable without naming `(T, E)`.
-        if kind == EventKind::RpcError {
-            let error = match super::super::decode_aligned::<RpcError>(bytes) {
-                Ok(err) => err,
-                Err(e) => super::super::transport_error("decode rpc error", e),
-            };
-            let _ = tx.try_send_event(Event::Error(ObservableError::Technical(error)));
-            release_handler(&handler_ports, &cid);
-            return;
-        }
-
-        match super::super::decode_aligned::<WireEvent<T, E>>(bytes) {
-            Ok(wire) => {
-                // Read on the wire event: a `CompleteWith` expands into `Next` +
-                // `Complete` and the call is over there.
-                let terminal = wire.is_terminal();
-                let (event, follow_up) = normalize_wire_event(wire);
-                if tx.try_send_event(event).is_err() {
-                    release_handler(&handler_ports, &cid);
-                    return;
-                }
-                if let Some(next) = follow_up {
-                    let _ = tx.try_send_event(next);
-                }
-                if terminal {
-                    release_handler(&handler_ports, &cid);
-                }
-            }
-            Err(e) => {
-                let _ = tx.try_send_event(Event::Error(ObservableError::Technical(
-                    super::super::transport_error("decode response", e),
-                )));
-                release_handler(&handler_ports, &cid);
-            }
-        }
+    // One `Arc` backs both the response handler and the stream cleanup: the handler
+    // table routes each response through it, and the stream releases the call
+    // through the same allocation when dropped.
+    let state = Arc::new(CallState {
+        tx,
+        ports: Arc::clone(&ports),
+        header,
     });
+    let handler: Arc<dyn ResponseHandler> = state.clone();
     lock(&ports.handlers).insert(cid, handler);
 
     Ok(PendingCall {
@@ -175,6 +247,7 @@ where
         header,
         deadline,
         stream: Some(rx),
+        state,
         armed: true,
     })
 }

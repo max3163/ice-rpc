@@ -112,6 +112,8 @@ pub use creation::{ObservableInput, defer, from, from_future, of, throw_error};
 pub use error::RpcError;
 pub use event::{Event, ObservableError, Sender, Subscriber};
 pub use rt::CancellationToken;
+#[doc(hidden)]
+pub use stream::CleanupAction;
 pub use stream::{Observable, channel, unbounded_channel};
 #[cfg(feature = "operators")]
 pub use subject::Subject;

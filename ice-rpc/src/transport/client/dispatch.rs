@@ -13,17 +13,23 @@ use super::super::Direction;
 use super::super::publish::try_publish;
 use super::ports::ConsumerPorts;
 
-/// Handler of one in-flight call: the sample's [`EventKind`] and its rkyv payload.
+/// Handler of one in-flight call: routes the sample's [`EventKind`] and its rkyv
+/// payload to the stream of the call.
 ///
 /// The kind is needed to pick the framing: a bare `RpcError` for a transport-level
-/// rejection, the method's `WireEvent<T, E>` otherwise.
-pub(super) type ResponseHandler = Arc<dyn Fn(EventKind, &[u8]) + Send + Sync>;
+/// rejection, the method's `WireEvent<T, E>` otherwise. A trait rather than a
+/// boxed closure so the transport can back it with the same `Arc` it also uses as
+/// the stream's drop cleanup — one allocation for both.
+pub(super) trait ResponseHandler: Send + Sync {
+    /// Routes one response sample to the call's stream.
+    fn on_response(&self, kind: EventKind, bytes: &[u8]);
+}
 
 /// Handlers of the calls in flight on one channel, keyed by correlation id.
 ///
 /// A [`crate::hash::FastMap`]: one insert and one remove per call, plus a lookup
 /// per response, so it uses the Fx hasher rather than the default SipHash.
-pub(super) type HandlerMap = FastMap<[u8; CORRELATION_ID_LEN], ResponseHandler>;
+pub(super) type HandlerMap = FastMap<[u8; CORRELATION_ID_LEN], Arc<dyn ResponseHandler>>;
 
 /// Removes the handler of one call, releasing its entry.
 ///
@@ -104,7 +110,7 @@ pub(super) fn spawn_response_dispatcher(channel: String, ports: Arc<ConsumerPort
                 // Cloned out so the lock is released before the handler runs.
                 let handler = lock(&ports.handlers).get(&header.correlation_id).cloned();
                 if let Some(handler) = handler {
-                    handler(header.event_kind(), payload);
+                    handler.on_response(header.event_kind(), payload);
                 }
             },
         );

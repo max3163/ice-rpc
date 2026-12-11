@@ -156,6 +156,10 @@ where
             if let Some((deadline, _)) = this.queue.front() {
                 let now = Instant::now();
                 if *deadline <= now {
+                    #[expect(
+                        clippy::expect_used,
+                        reason = "the head was just read from the same queue"
+                    )]
                     let (_, event) = this.queue.pop_front().expect("queue head");
                     // The next head needs a timer of its own.
                     *this.sleep = None;
@@ -252,6 +256,10 @@ where
                 Poll::Ready(Some(event))
             }
             Poll::Ready(None) => Poll::Ready(None),
+            #[expect(
+                clippy::expect_used,
+                reason = "a `Pending` source always has the silence timer set"
+            )]
             Poll::Pending => match this.sleep.as_mut().expect("sleep future").as_mut().poll(cx) {
                 Poll::Ready(()) => {
                     *this.done = true;

@@ -85,7 +85,12 @@
 //! [`Observable::timeout`] is a per-event **silence watchdog** on an
 //! active stream, reset after every event.
 
-#![cfg_attr(test, allow(clippy::unwrap_used))] // test code may panic
+#![cfg_attr(test, allow(clippy::unwrap_used))]
+// test code may panic
+// `expect` stays legal, but only where an invariant justifies it: every
+// production site carries an `#[expect(..., reason = "…")]`, so the lint turns a
+// new one into a warning instead of letting the policy rot.
+#![cfg_attr(not(test), warn(clippy::expect_used))]
 
 mod creation;
 mod error;

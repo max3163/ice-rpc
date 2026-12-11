@@ -273,7 +273,13 @@
 //! | `locator` | `ServiceLocator` : registration, lazy consumer proxies, lifecycle |
 //! | `codegen` | Internal contract for the generated code: wire types, provider primitives, constants, plumbing, dependency re-exports (doc-hidden) |
 
-#![cfg_attr(test, allow(clippy::unwrap_used))] // test code may panic
+#![cfg_attr(test, allow(clippy::unwrap_used))]
+// test code may panic
+// `expect` stays legal, but only where an invariant justifies it: every
+// production site carries an `#[expect(..., reason = "…")]`, so the lint turns a
+// new one into a warning instead of letting the policy rot. The crate has none
+// today; `bridge.rs` and the transport modules only assert inside their tests.
+#![cfg_attr(not(test), warn(clippy::expect_used))]
 pub use ice_rpc_macros::{main, payload, service};
 
 // The macro is re-exported so an implementation can write

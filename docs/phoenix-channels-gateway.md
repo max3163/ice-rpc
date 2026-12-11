@@ -2,7 +2,7 @@
 
 - **Status**: implemented
 - **Scope**: the optional `channels-*` features and
-  [`ice-rpc/src/channels_gateway.rs`](../ice-rpc/src/channels_gateway.rs:1)
+  [`ice-rpc/src/channels_gateway/`](../ice-rpc/src/channels_gateway/mod.rs:1)
 - **Client**: the standard JavaScript `phoenix` package, WebSocket transport
 - **Replaces**: the abandoned Socket.IO plan
   ([`plans/socketio-gateway.md`](../plans/socketio-gateway.md:1))
@@ -222,10 +222,12 @@ no authorizer is configured.
 
 ## Testing
 
-- [`ice-rpc/src/channels_gateway.rs`](../ice-rpc/src/channels_gateway.rs:1)
+- [`ice-rpc/src/channels_gateway/`](../ice-rpc/src/channels_gateway/mod.rs:1)
   tests ref validation, payload parsing, admission limits, duplicate refs,
   per-topic call tables, leave and rejoin isolation, per-call cancellation,
-  shutdown, origin matching, outcome payloads and the error code mapping.
+  shutdown, origin matching, outcome payloads and the error code mapping. The
+  protocol tests live in `protocol/tests.rs`, the state tests in `state/tests.rs`
+  and the configuration tests in `tests.rs`, next to the code they exercise.
 - [`ice-rpc/tests/channels_gateway.rs`](../ice-rpc/tests/channels_gateway.rs:1)
   runs the real `start_channels_server_with_config` entry point and speaks the
   Phoenix V2 array format directly: per-service joins, a second service on the

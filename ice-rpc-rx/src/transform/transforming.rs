@@ -140,6 +140,10 @@ where
         let mut this = self.project();
         match futures_lite::Stream::poll_next(this.source.as_mut(), cx) {
             Poll::Ready(Some(Event::Next(v))) => {
+                #[expect(
+                    clippy::expect_used,
+                    reason = "the accumulator is restored before every poll returns"
+                )]
                 let acc = this.acc.take().expect("scan accumulator");
                 let next = (this.f)(acc, v);
                 let out = next.clone();
@@ -210,6 +214,10 @@ where
             // The active projected stream is polled first: it may still carry values.
             if this.projected.is_some() {
                 let polled = {
+                    #[expect(
+                        clippy::expect_used,
+                        reason = "a projected stream that is `Some` is always pinned in place"
+                    )]
                     let projected = this
                         .projected
                         .as_mut()

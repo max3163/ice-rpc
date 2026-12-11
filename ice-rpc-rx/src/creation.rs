@@ -145,6 +145,7 @@ where
     T: Send + 'static,
     E: Send + 'static,
 {
+    #[expect(clippy::expect_used, reason = "`defer` polls its factory exactly once")]
     fn into_observable(self) -> Observable<T, E> {
         // Created on the first poll of the observable: the same laziness as `defer`.
         let mut future = Some(self);
@@ -169,6 +170,7 @@ where
 /// let stream: Observable<i32, String> = from_future(async { Ok(7) });
 /// assert_eq!(block_on(stream.collect()).expect("clean completion"), vec![7]);
 /// ```
+#[expect(clippy::expect_used, reason = "`defer` polls its factory exactly once")]
 pub fn from_future<T, E, F>(future: F) -> Observable<T, E>
 where
     F: std::future::Future<Output = Result<T, E>> + Send + 'static,
@@ -459,6 +461,10 @@ where
         loop {
             // The first poll is where the factory runs — and the only one.
             if this.pending.is_none() && this.stream.is_none() {
+                #[expect(
+                    clippy::expect_used,
+                    reason = "the factory is taken on the first poll and never again"
+                )]
                 let mut factory = this.factory.take().expect("the factory runs once");
                 this.pending.set(Some(factory()));
             }

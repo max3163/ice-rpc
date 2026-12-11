@@ -618,6 +618,7 @@ mod tests {
     /// An operator moves its source into its own wrapper, so the cleanup must
     /// survive the whole pipeline: it fires with the pipeline, not with the
     /// intermediate observable that built it.
+    #[cfg(feature = "operators")]
     #[test]
     fn a_pipeline_keeps_the_cleanup_until_it_is_dropped() {
         let ran = Arc::new(AtomicBool::new(false));
@@ -692,6 +693,7 @@ mod tests {
 
     /// The realistic trigger of the same case: a pipeline that dropped every
     /// value ends on its exhausted source and must still return.
+    #[cfg(feature = "operators")]
     #[test]
     fn last_value_is_empty_when_a_pipeline_dropped_everything() {
         let last = crate::rt::block_on(

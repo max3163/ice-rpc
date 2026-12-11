@@ -57,6 +57,10 @@ where
             // Recovering: the recovery stream is the only source left.
             if this.recovery.is_some() {
                 let polled = {
+                    #[expect(
+                        clippy::expect_used,
+                        reason = "a recovery stream that is `Some` is always pinned in place"
+                    )]
                     let recovery = this
                         .recovery
                         .as_mut()
@@ -85,6 +89,10 @@ where
                 // travel untouched.
                 Poll::Ready(Some(Event::Error(crate::ObservableError::Business(e)))) => {
                     // The selector runs once: a recovery error is not caught again.
+                    #[expect(
+                        clippy::expect_used,
+                        reason = "the selector is taken on the first business error only"
+                    )]
                     let f = this
                         .f
                         .take()

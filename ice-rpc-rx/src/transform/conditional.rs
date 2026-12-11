@@ -59,6 +59,10 @@ where
         // Polled first: a notifier ready at the same instant as a value wins.
         if this.notifier.is_some() {
             let polled = {
+                #[expect(
+                    clippy::expect_used,
+                    reason = "a notifier that is `Some` is always pinned in place"
+                )]
                 let notifier = this.notifier.as_mut().as_pin_mut().expect("notifier");
                 futures_lite::Stream::poll_next(notifier, cx)
             };

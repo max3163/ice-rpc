@@ -1,351 +1,25 @@
-//! Consumer side: request publication and response routing.
+//! Registration and publication of one call, blocking and async.
 
 use std::cell::Cell;
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Instant;
 
 use iceoryx2::prelude::*;
 use rkyv::api::high::to_bytes_in;
 use rkyv::util::AlignedVec;
 
-use super::notify::Coalescer;
-use super::open::{OpenMode, open_event_service, open_service, retry_open};
-use super::publish::{
-    FirstAttempt, first_attempt, publish_one_way, publish_until_deadline, try_publish,
-};
-use super::{
-    Direction, IoxEvent, IoxListener, IoxNotifier, IoxPubSub, IoxPublisher, IoxSubscriber,
-    OPEN_RETRY_ATTEMPTS, PAYLOAD_ALIGNMENT, PROVIDER_WAIT_DEFAULT, REQUEST_NOTIFY_SUFFIX,
-    REQUEST_SCRATCH_CAPACITY, REQUEST_SUFFIX, RESPONSE_NOTIFY_SUFFIX, RESPONSE_SUFFIX, shared_node,
-    transport_error,
-};
-use crate::global::Locked;
 use crate::sync::lock;
 use crate::types::{
-    CORRELATION_ID_LEN, CallContext, Event, EventKind, MethodId, Observable, ObservableError,
-    RpcError, RpcHeader, ServiceRef, TraceContext, WireEvent, fmt_correlation_id, next_span_id,
-    normalize_wire_event, unbounded_channel,
+    Event, EventKind, MethodId, Observable, ObservableError, RpcError, RpcHeader, ServiceRef,
+    WireEvent, normalize_wire_event, unbounded_channel,
 };
 
-/// Handler of one in-flight call: the sample's [`EventKind`] and its rkyv payload.
-///
-/// The kind is needed to pick the framing: a bare `RpcError` for a transport-level
-/// rejection, the method's `WireEvent<T, E>` otherwise.
-type ResponseHandler = Arc<dyn Fn(EventKind, &[u8]) + Send + Sync>;
-
-/// Handlers of the calls in flight on one channel, keyed by correlation id.
-///
-/// A [`crate::hash::FastMap`]: one insert and one remove per call, plus a lookup
-/// per response, so it uses the Fx hasher rather than the default SipHash.
-type HandlerMap = crate::hash::FastMap<[u8; CORRELATION_ID_LEN], ResponseHandler>;
-
-/// Removes the handler of one call, releasing its entry.
-///
-/// Returns `true` when the entry was still there — which is exactly what "the
-/// call is still in flight" means, since the terminal event of a call removes it
-/// too. That answer is what separates an abandoned call, which must be cancelled
-/// remotely, from an answered one, which has nothing left to cancel.
-///
-/// Idempotent, because both the terminal event of the call and the drop of its
-/// response stream call it.
-fn release_handler(ports: &ConsumerPorts, cid: &[u8; CORRELATION_ID_LEN]) -> bool {
-    lock(&ports.handlers).remove(cid).is_some()
-}
-
-/// Tells the provider to abandon the call of `request`, best-effort.
-///
-/// Published by the drop of a response stream whose call is **still in flight**,
-/// and only then: a call already closed by a terminal event has nothing left to
-/// cancel. This is what turns a local abandonment (`timeout`, `take_until_token`,
-/// a dropped stream) into a remote one, instead of leaving a query, a report or a
-/// scan running for a consumer that stopped listening.
-///
-/// Three properties, all deliberate:
-///
-/// - **one sample, no waiting**: the caller drops a stream on whatever thread it
-///   happens to be on, so nothing here may block — not even the provider wait a
-///   request is allowed;
-/// - **the channel sequence is consumed**: a sample loss is detected in the gap
-///   of [`RpcHeader::seq`], so a Cancel that skipped the counter would make the
-///   observer report a loss that does not exist;
-/// - **best-effort**: no subscriber connected, or a full buffer, and the Cancel
-///   is simply lost. Cancelling a call nobody serves is not worth failing for.
-fn publish_cancel(ports: &ConsumerPorts, request: &RpcHeader) {
-    let header =
-        RpcHeader::cancel_from(request).with_seq(ports.seq.fetch_add(1, Ordering::Relaxed));
-    log::debug!(
-        "[transport] cancelling call {}",
-        fmt_correlation_id(&header.correlation_id)
-    );
-
-    publish_best_effort(ports, header);
-
-    // Coalesced: the provider may see the Cancel one deadline (1 ms) later.
-    if ports.last_request_notify.should_notify() {
-        let _ = ports
-            .request_notifier
-            .notify_with_custom_event_id(EventId::new(0));
-    }
-}
-
-/// Publishes one sample without ever waiting for anything.
-///
-/// Unlike [`publish_until_delivered`], this does **not** consult the global
-/// shutdown tokens: a client asked to stop is precisely a client whose providers
-/// should stop too, and one non-blocking write on shared memory is the right cost
-/// for saying so. A failed attempt is logged and dropped.
-fn publish_best_effort(ports: &ConsumerPorts, header: RpcHeader) {
-    match try_publish(&ports.publisher, header, &[]) {
-        // `Ok(false)`: no subscriber yet, or a full buffer.
-        Ok(_) => {}
-        Err(e) => log::debug!("[transport] best-effort sample not published: {e}"),
-    }
-}
-
-/// Every port, handler table and counter of one consumed channel, kept alive for
-/// the process lifetime.
-///
-/// Per channel rather than per service: the services of a channel share the same
-/// request channel, routed by correlation id. The handler table is private to
-/// the channel, so routing a response never contends with the other channels.
-struct ConsumerPorts {
-    /// Request service, read for its subscriber count before every publication.
-    request_service: IoxPubSub,
-    /// Response service, read for its **publisher** count by the liveness probe.
-    ///
-    /// The provider owns that publisher, so the count answers whether a provider
-    /// is connected — and reading it costs one atomic load, where opening the
-    /// service costs a file open plus a deserialization.
-    response_service: IoxPubSub,
-    _request_notify: IoxEvent,
-    _response_notify: IoxEvent,
-    /// Receives the responses of every call of the channel.
-    subscriber: IoxSubscriber,
-    /// Wakes the subscriber up when a response is published.
-    listener: IoxListener,
-    publisher: IoxPublisher,
-    request_notifier: IoxNotifier,
-    /// Handlers of the calls in flight, keyed by correlation id.
-    handlers: Mutex<HandlerMap>,
-    /// Coalescing window of the provider wake-ups.
-    last_request_notify: Coalescer,
-    /// Per-channel monotonic publication counter, stamped into
-    /// [`RpcHeader::seq`](crate::types::RpcHeader::seq).
-    ///
-    /// Scoped to this channel on purpose: the correlation-id counter is
-    /// process-wide, so reusing it would inject gaps whenever another channel
-    /// publishes in between, defeating loss detection.
-    seq: AtomicU64,
-}
-
-/// Ports of the channels this process consumes, keyed by channel name.
-fn consumer_cache() -> &'static Locked<HashMap<String, Arc<ConsumerPorts>>> {
-    static CACHE: Locked<HashMap<String, Arc<ConsumerPorts>>> = Locked::new();
-    &CACHE
-}
-
-/// Answers the provider liveness of `channel` from ports already opened here.
-///
-/// `None` when this process never consumed the channel: the caller then has to
-/// open the service, which is the expensive half of the probe (a name lookup, a
-/// static-config open and a deserialization, measured at 131 µs in release on
-/// the development machine, against a few nanoseconds for the count).
-///
-/// The signal is deliberately the **publisher** count of the response service,
-/// not the subscriber count of the request one: an out-of-band observer
-/// subscribes to either direction, so a subscriber count would report a peer
-/// that can never answer.
-pub(super) fn cached_provider_connected(channel: &str) -> Option<bool> {
-    consumer_cache().with(|cache| {
-        cache.get(channel).map(|ports| {
-            ports
-                .response_service
-                .dynamic_config()
-                .number_of_publishers()
-                > 0
-        })
-    })
-}
-
-/// Drops the cached ports of every consumed channel, returning how many.
-///
-/// The cache lives in a `static`, and Rust never drops a `static`: without this,
-/// a consumer that **created** a service — it opened it before any provider
-/// existed — would keep that service alive on the bus after its own exit. Called
-/// at shutdown, once the dispatch threads are joined.
-pub(super) fn release_consumer_ports() -> usize {
-    consumer_cache().with(|cache| {
-        let count = cache.len();
-        cache.clear();
-        count
-    })
-}
-
-/// Resolves [`PROVIDER_WAIT_DEFAULT`], allowing an environment override.
-fn provider_wait_timeout() -> Duration {
-    std::env::var("ICE_RPC_PROVIDER_WAIT_MS")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .map(Duration::from_millis)
-        .unwrap_or(PROVIDER_WAIT_DEFAULT)
-}
-
-/// Opens (once per process) the ports of `channel` on the consumer side and
-/// starts the response dispatch thread.
-///
-/// The ports are per channel, not per service: every service of a channel sends
-/// on the same request channel, routed by correlation id. The cache lock is held
-/// across the creation so a single set of ports is created under a race.
-fn consumer_ports(channel: &str) -> Result<Arc<ConsumerPorts>, RpcError> {
-    // Held across creation so two threads never open the same channel twice.
-    consumer_cache().with(|cache| {
-        if let Some(ports) = cache.get(channel) {
-            return Ok(ports.clone());
-        }
-        // Transient open failures are retried; others return at once.
-        let ports = retry_open(
-            channel,
-            OPEN_RETRY_ATTEMPTS,
-            crate::global_cancel_token(),
-            || open_consumer_ports(channel),
-        )?;
-        cache.insert(channel.to_owned(), ports.clone());
-        Ok(ports)
-    })
-}
-
-/// Opens the ports of `channel` and starts its response dispatch thread.
-///
-/// Split from [`consumer_ports`] so the cache stays locked over the whole
-/// creation while this function remains a straight-line setup.
-fn open_consumer_ports(channel: &str) -> Result<Arc<ConsumerPorts>, RpcError> {
-    let node = shared_node()?;
-    let request_service = open_service(&node, channel, REQUEST_SUFFIX, OpenMode::CreateOrOpen)?;
-    let response_service = open_service(&node, channel, RESPONSE_SUFFIX, OpenMode::CreateOrOpen)?;
-    let request_notify = open_event_service(
-        &node,
-        channel,
-        REQUEST_NOTIFY_SUFFIX,
-        OpenMode::CreateOrOpen,
-    )?;
-    let response_notify = open_event_service(
-        &node,
-        channel,
-        RESPONSE_NOTIFY_SUFFIX,
-        OpenMode::CreateOrOpen,
-    )?;
-
-    // Declared by the service before its ports were opened (see
-    // `declare_channel_max_slice_len`, `declare_channel_max_loaned_samples` and
-    // `declare_channel_allocation_policy`); other publisher settings come from
-    // the iceoryx2 configuration.
-    let max_slice_len = super::channel_max_slice_len(channel);
-    let max_loaned_samples = super::channel_max_loaned_samples(channel);
-    let allocation_strategy = super::channel_allocation_strategy(channel);
-    let publisher = request_service
-        .publisher_builder()
-        .initial_max_slice_len(max_slice_len)
-        .max_loaned_samples(max_loaned_samples)
-        .allocation_strategy(allocation_strategy)
-        .create()
-        .map_err(|e| transport_error("request publisher", e))?;
-    let request_notifier = request_notify
-        .notifier_builder()
-        .create()
-        .map_err(|e| transport_error("request notifier", e))?;
-    let subscriber = response_service
-        .subscriber_builder()
-        .create()
-        .map_err(|e| transport_error("response subscriber", e))?;
-    let listener = response_notify
-        .listener_builder()
-        .create()
-        .map_err(|e| transport_error("response listener", e))?;
-
-    let ports = Arc::new(ConsumerPorts {
-        request_service,
-        response_service,
-        _request_notify: request_notify,
-        _response_notify: response_notify,
-        subscriber,
-        listener,
-        publisher,
-        request_notifier,
-        handlers: Mutex::new(crate::hash::FastMap::default()),
-        last_request_notify: Coalescer::new(),
-        seq: AtomicU64::new(0),
-    });
-
-    // The thread owns a clone: its ports must outlive the receive loop.
-    spawn_response_dispatcher(channel.to_owned(), Arc::clone(&ports));
-
-    Ok(ports)
-}
-
-/// Blocks on the response event and routes every sample to its handler.
-fn spawn_response_dispatcher(channel: String, ports: Arc<ConsumerPorts>) {
-    let handle = crate::rt::spawn_blocking(move || {
-        let cancel = crate::global_cancel_token().clone();
-        super::pump::run_receive_loop(
-            &channel,
-            Direction::Response,
-            &ports.subscriber,
-            &ports.listener,
-            || cancel.is_cancelled(),
-            |header, payload| {
-                // Cloned out so the lock is released before the handler runs.
-                let handler = lock(&ports.handlers).get(&header.correlation_id).cloned();
-                if let Some(handler) = handler {
-                    handler(header.event_kind(), payload);
-                }
-            },
-        );
-        log::debug!("[transport] response dispatcher for '{channel}' stopped");
-    });
-    crate::locator::ServiceLocator::global().register_shutdown_handle(handle);
-}
-
-/// Trace to send on a call emitted from this thread.
-///
-/// Outside a handler the installed collector is asked for the caller's span, and
-/// with no collector the call opens a trace of its own — the behaviour every build
-/// had before the hook existed.
-///
-/// Inside a handler the ambient call context already carries the trace to
-/// continue, and it also supplies the hop's span id. The collector's context wins
-/// over it only when it carries that same trace: the span id it reports is then
-/// the one its own export contains, which is what the next hop must parent on. A
-/// collector span sitting in another trace belongs to the application around the
-/// call, not to the call, and must not make the chain jump.
-///
-/// `inject` is a parameter rather than a direct call so the precedence rules are
-/// testable without installing process-wide state.
-pub fn outgoing_trace_with(inject: impl FnOnce() -> Option<TraceContext>) -> TraceContext {
-    let injected = inject();
-
-    if let Some(ctx) = CallContext::current() {
-        return match injected.filter(|trace| trace.trace_id == ctx.trace().trace_id) {
-            Some(trace) => trace,
-            None => ctx.child_trace(),
-        };
-    }
-
-    injected.unwrap_or_else(|| TraceContext::new_root().continued_or_root(next_span_id()))
-}
-
-/// [`outgoing_trace_with`] against the hooks installed for this process.
-pub fn outgoing_trace() -> TraceContext {
-    #[cfg(feature = "tracing")]
-    {
-        outgoing_trace_with(crate::trace::inject)
-    }
-    #[cfg(not(feature = "tracing"))]
-    {
-        outgoing_trace_with(|| None)
-    }
-}
+use super::super::publish::{FirstAttempt, first_attempt, publish_one_way, publish_until_deadline};
+use super::super::{PAYLOAD_ALIGNMENT, REQUEST_SCRATCH_CAPACITY, WireDecode};
+use super::dispatch::{ResponseHandler, publish_cancel, release_handler};
+use super::outgoing_trace;
+use super::ports::{ConsumerPorts, consumer_ports, provider_wait_timeout};
 
 /// A call whose response handler is registered and whose header is built, but
 /// that has **not** been published yet.
@@ -438,13 +112,7 @@ fn register_call<T, E>(
 where
     T: Send + 'static,
     E: Send + 'static,
-    WireEvent<T, E>: rkyv::Archive,
-    <WireEvent<T, E> as rkyv::Archive>::Archived: rkyv::Deserialize<
-            WireEvent<T, E>,
-            rkyv::rancor::Strategy<rkyv::de::Pool, rkyv::rancor::Error>,
-        >,
-    for<'a> <WireEvent<T, E> as rkyv::Archive>::Archived:
-        rkyv::bytecheck::CheckBytes<rkyv::api::high::HighValidator<'a, rkyv::rancor::Error>>,
+    WireEvent<T, E>: WireDecode,
 {
     let ports = consumer_ports(channel)?;
     let deadline = Instant::now() + provider_wait_timeout();
@@ -464,16 +132,16 @@ where
     let handler: ResponseHandler = Arc::new(move |kind: EventKind, bytes: &[u8]| {
         // A bare `RpcError`, decodable without naming `(T, E)`.
         if kind == EventKind::RpcError {
-            let error = match super::decode_aligned::<RpcError>(bytes) {
+            let error = match super::super::decode_aligned::<RpcError>(bytes) {
                 Ok(err) => err,
-                Err(e) => transport_error("decode rpc error", e),
+                Err(e) => super::super::transport_error("decode rpc error", e),
             };
             let _ = tx.try_send_event(Event::Error(ObservableError::Technical(error)));
             release_handler(&handler_ports, &cid);
             return;
         }
 
-        match super::decode_aligned::<WireEvent<T, E>>(bytes) {
+        match super::super::decode_aligned::<WireEvent<T, E>>(bytes) {
             Ok(wire) => {
                 // Read on the wire event: a `CompleteWith` expands into `Next` +
                 // `Complete` and the call is over there.
@@ -492,7 +160,7 @@ where
             }
             Err(e) => {
                 let _ = tx.try_send_event(Event::Error(ObservableError::Technical(
-                    transport_error("decode response", e),
+                    super::super::transport_error("decode response", e),
                 )));
                 release_handler(&handler_ports, &cid);
             }
@@ -565,7 +233,8 @@ where
 /// call rather than an error.
 ///
 /// The trace travels like a normal call's, so the provider's
-/// [`CallContext`] continues the emitter's trace even though nothing comes back.
+/// [`CallContext`](crate::types::CallContext) continues the emitter's trace even
+/// though nothing comes back.
 ///
 /// # Cost
 /// Encoded into the thread-local buffer, published once, done: **115 ns** per
@@ -777,13 +446,7 @@ fn register_and_attempt<T, E>(
 where
     T: Send + 'static,
     E: Send + 'static,
-    WireEvent<T, E>: rkyv::Archive,
-    <WireEvent<T, E> as rkyv::Archive>::Archived: rkyv::Deserialize<
-            WireEvent<T, E>,
-            rkyv::rancor::Strategy<rkyv::de::Pool, rkyv::rancor::Error>,
-        >,
-    for<'a> <WireEvent<T, E> as rkyv::Archive>::Archived:
-        rkyv::bytecheck::CheckBytes<rkyv::api::high::HighValidator<'a, rkyv::rancor::Error>>,
+    WireEvent<T, E>: WireDecode,
 {
     let mut pending = register_call::<T, E>(channel, service, method_id)?;
     match first_attempt(
@@ -880,85 +543,4 @@ where
         cell.set(Some(bytes));
         sent
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A context the injected hook could report, distinct from any minted one.
-    fn injected() -> TraceContext {
-        TraceContext {
-            trace_id: [4u8; 16],
-            parent_span_id: 0xfeed,
-            flags: 1,
-        }
-    }
-
-    /// Inside a handler, a collector span in another trace is around the call, not
-    /// part of it: the ambient context is what the hop continues.
-    #[test]
-    fn the_ambient_context_wins_when_the_collector_is_in_another_trace() {
-        let header = RpcHeader::request("method", 1, 1).with_trace(TraceContext::new_root());
-        let ctx = CallContext::new(&header, "Svc", "method");
-        let _scope = ctx.enter_ambient();
-
-        let trace = outgoing_trace_with(|| Some(injected()));
-
-        assert_eq!(
-            trace.trace_id,
-            ctx.trace().trace_id,
-            "the call must not jump to the collector's trace"
-        );
-        assert_eq!(
-            trace.parent_span_id,
-            ctx.span_id(),
-            "the hop is parented on the served call"
-        );
-    }
-
-    /// Inside a handler, a collector that adopted the served trace owns the span id
-    /// of the hop, because that is the id its own export contains.
-    #[test]
-    fn the_collector_of_the_served_trace_supplies_the_hop_span_id() {
-        let header = RpcHeader::request("method", 1, 1).with_trace(TraceContext::new_root());
-        let ctx = CallContext::new(&header, "Svc", "method");
-        let _scope = ctx.enter_ambient();
-
-        let current = TraceContext {
-            trace_id: ctx.trace().trace_id,
-            parent_span_id: 0x4242,
-            flags: 1,
-        };
-        assert_eq!(
-            outgoing_trace_with(|| Some(current)),
-            current,
-            "the collector's span id becomes the parent-id of the next hop"
-        );
-    }
-
-    /// Outside a handler, the collector's context travels unchanged, ids included.
-    #[test]
-    fn the_hook_supplies_the_trace_outside_a_handler() {
-        assert_eq!(
-            outgoing_trace_with(|| Some(injected())),
-            injected(),
-            "the injected ids are copied to the header as-is"
-        );
-    }
-
-    /// With no collector, a call still opens a valid trace of its own.
-    #[test]
-    fn no_hook_starts_a_root_trace() {
-        let trace = outgoing_trace_with(|| None);
-
-        assert!(
-            trace.is_present(),
-            "a call always opens or continues a trace"
-        );
-        assert_ne!(
-            trace.parent_span_id, 0,
-            "a traceparent parent-id is never zero"
-        );
-    }
 }

@@ -224,6 +224,10 @@ mod imp {
             let executor = Arc::new(async_executor::Executor::new());
             for index in 1..=worker_threads() {
                 let worker = Arc::clone(&executor);
+                #[expect(
+                    clippy::expect_used,
+                    reason = "a worker thread that cannot start leaves no executor to fall back to"
+                )]
                 std::thread::Builder::new()
                     .name(format!("ice-rpc-rt-{index}"))
                     .spawn(move || {
@@ -438,6 +442,10 @@ impl Spawner {
 /// Lazily created and process-wide: the alternative is a provider that works
 /// inside `#[ice_rpc::main]` and panics outside it.
 #[cfg(feature = "tokio")]
+#[expect(
+    clippy::expect_used,
+    reason = "without its fallback runtime, a spawned provider task would never run"
+)]
 fn fallback_runtime() -> &'static tokio::runtime::Runtime {
     static RUNTIME: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
     RUNTIME.get_or_init(|| {
@@ -575,6 +583,13 @@ pub fn block_on<F: Future>(future: F) -> F::Output {
 /// `#[doc(hidden)]`: this is a test helper shared by `ice-rpc-rx` and `ice-rpc`,
 /// not part of the API.
 #[doc(hidden)]
+#[cfg_attr(
+    feature = "tokio",
+    expect(
+        clippy::expect_used,
+        reason = "the test helper's runtime must exist; failing to build it is a broken environment"
+    )
+)]
 pub fn test_block_on<F: Future>(future: F) -> F::Output {
     #[cfg(feature = "tokio")]
     {

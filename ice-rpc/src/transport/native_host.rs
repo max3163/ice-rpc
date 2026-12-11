@@ -13,8 +13,7 @@
 
 use std::future::Future;
 
-use rkyv::util::AlignedVec;
-
+use super::WireEncode;
 use super::bridge::{
     BoxResponseFuture, DecodeFailure, OwnedEmitter, observable_to_responses, reject_undecodable,
     reject_undecodable_oneway,
@@ -43,16 +42,7 @@ where
     Fut: Future<Output = Observable<Ok, Err>> + Send + 'static,
     Ok: Send + 'static,
     Err: Send + 'static,
-    for<'a> WireEvent<Ok, Err>: rkyv::Serialize<
-            rkyv::rancor::Strategy<
-                rkyv::ser::Serializer<
-                    AlignedVec,
-                    rkyv::ser::allocator::ArenaHandle<'a>,
-                    rkyv::ser::sharing::Share,
-                >,
-                rkyv::rancor::Error,
-            >,
-        >,
+    WireEvent<Ok, Err>: WireEncode,
 {
     let request = match decode(payload) {
         Ok(request) => request,
@@ -79,16 +69,7 @@ where
     Fut: Future<Output = Observable<Ok, Err>> + Send + 'static,
     Ok: Send + 'static,
     Err: Send + 'static,
-    for<'a> WireEvent<Ok, Err>: rkyv::Serialize<
-            rkyv::rancor::Strategy<
-                rkyv::ser::Serializer<
-                    AlignedVec,
-                    rkyv::ser::allocator::ArenaHandle<'a>,
-                    rkyv::ser::sharing::Share,
-                >,
-                rkyv::rancor::Error,
-            >,
-        >,
+    WireEvent<Ok, Err>: WireEncode,
 {
     let request = match decode(payload) {
         Ok(request) => request,
@@ -106,16 +87,7 @@ where
     Fut: Future<Output = Observable<Ok, Err>> + Send + 'static,
     Ok: Send + 'static,
     Err: Send + 'static,
-    for<'a> WireEvent<Ok, Err>: rkyv::Serialize<
-            rkyv::rancor::Strategy<
-                rkyv::ser::Serializer<
-                    AlignedVec,
-                    rkyv::ser::allocator::ArenaHandle<'a>,
-                    rkyv::ser::sharing::Share,
-                >,
-                rkyv::rancor::Error,
-            >,
-        >,
+    WireEvent<Ok, Err>: WireEncode,
 {
     let mut emitter = emitter;
     let stream = call(request).await;

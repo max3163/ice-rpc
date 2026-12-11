@@ -3,10 +3,9 @@
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use rkyv::api::high::to_bytes_in;
 use rkyv::util::AlignedVec;
 
-use super::{PAYLOAD_ALIGNMENT, REQUEST_SCRATCH_CAPACITY};
+use super::{PAYLOAD_ALIGNMENT, REQUEST_SCRATCH_CAPACITY, WireEncode};
 use crate::hash::IdMap;
 use crate::types::{
     Event, EventKind, MethodId, Observable, RpcError, RpcHeader, ServiceRef, WireEvent,
@@ -163,16 +162,7 @@ where
     S: ResponseEmitter + ?Sized,
     T: Send + 'static,
     E: Send + 'static,
-    for<'a> WireEvent<T, E>: rkyv::Serialize<
-            rkyv::rancor::Strategy<
-                rkyv::ser::Serializer<
-                    rkyv::util::AlignedVec,
-                    rkyv::ser::allocator::ArenaHandle<'a>,
-                    rkyv::ser::sharing::Share,
-                >,
-                rkyv::rancor::Error,
-            >,
-        >,
+    WireEvent<T, E>: WireEncode,
 {
     let mut scratch = AlignedVec::<{ PAYLOAD_ALIGNMENT }>::with_capacity(REQUEST_SCRATCH_CAPACITY);
     // Pinned on the stack: `Observable` is not `Unpin`, and nothing is allocated.
@@ -199,8 +189,8 @@ where
             EventKind,
             Result<AlignedVec<{ PAYLOAD_ALIGNMENT }>, rkyv::rancor::Error>,
         ) = match &wire {
-            WireEvent::RpcError(err) => (EventKind::RpcError, to_bytes_in(err, scratch)),
-            _ => (wire.kind(), to_bytes_in(&wire, scratch)),
+            WireEvent::RpcError(err) => (EventKind::RpcError, err.to_wire_bytes(scratch)),
+            _ => (wire.kind(), wire.to_wire_bytes(scratch)),
         };
         let (kind, result) = framed;
 
@@ -226,7 +216,7 @@ where
         let error = RpcError::TransportError("stream closed before completion".to_string());
         scratch.clear();
         let encoded: Result<AlignedVec<{ PAYLOAD_ALIGNMENT }>, rkyv::rancor::Error> =
-            to_bytes_in(&error, scratch);
+            error.to_wire_bytes(scratch);
         if let Ok(bytes) = encoded {
             emitter.emit(EventKind::RpcError, &bytes);
         }
@@ -389,7 +379,7 @@ impl ServiceDispatcher {
 pub fn emit_rpc_error(err: RpcError, emitter: &mut dyn ResponseEmitter) -> bool {
     let scratch = AlignedVec::<{ PAYLOAD_ALIGNMENT }>::with_capacity(REQUEST_SCRATCH_CAPACITY);
     let encoded: Result<AlignedVec<{ PAYLOAD_ALIGNMENT }>, rkyv::rancor::Error> =
-        to_bytes_in(&err, scratch);
+        err.to_wire_bytes(scratch);
     match encoded {
         Ok(bytes) => emitter.emit(EventKind::RpcError, &bytes),
         Err(e) => {

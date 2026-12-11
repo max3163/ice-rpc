@@ -112,13 +112,7 @@ pub fn decode_response<T, E>(
     render_err: impl Fn(&E) -> String,
 ) -> Option<String>
 where
-    crate::types::WireEvent<T, E>: rkyv::Archive,
-    <crate::types::WireEvent<T, E> as rkyv::Archive>::Archived: rkyv::Deserialize<
-            crate::types::WireEvent<T, E>,
-            rkyv::rancor::Strategy<rkyv::de::Pool, rkyv::rancor::Error>,
-        >,
-    for<'a> <crate::types::WireEvent<T, E> as rkyv::Archive>::Archived:
-        rkyv::bytecheck::CheckBytes<rkyv::api::high::HighValidator<'a, rkyv::rancor::Error>>,
+    crate::types::WireEvent<T, E>: crate::transport::WireDecode,
 {
     use crate::types::WireEvent;
     crate::transport::decode_aligned::<WireEvent<T, E>>(payload)
@@ -137,13 +131,7 @@ where
 /// methods return `Observable<(), E>` — only needs the error renderer.
 pub fn decode_response_unit<E>(payload: &[u8], render_err: impl Fn(&E) -> String) -> Option<String>
 where
-    crate::types::WireEvent<(), E>: rkyv::Archive,
-    <crate::types::WireEvent<(), E> as rkyv::Archive>::Archived: rkyv::Deserialize<
-            crate::types::WireEvent<(), E>,
-            rkyv::rancor::Strategy<rkyv::de::Pool, rkyv::rancor::Error>,
-        >,
-    for<'a> <crate::types::WireEvent<(), E> as rkyv::Archive>::Archived:
-        rkyv::bytecheck::CheckBytes<rkyv::api::high::HighValidator<'a, rkyv::rancor::Error>>,
+    crate::types::WireEvent<(), E>: crate::transport::WireDecode,
 {
     use crate::types::WireEvent;
     crate::transport::decode_aligned::<WireEvent<(), E>>(payload)

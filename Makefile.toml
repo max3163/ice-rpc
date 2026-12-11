@@ -524,6 +524,71 @@ command = "cargo"
 args = ["clippy", "-p", "ice-rpc-rx", "--all-targets"]
 
 # =============================================================================
+# FEATURE MATRIX
+#
+# One strict row per valid deployment shape: `--no-default-features` is what
+# proves the combination on its own, without the fallback following it in. The
+# table of valid rows and the reasons the invalid ones are refused live in
+# `docs/features.md`; `features-matrix` is the single command that runs them.
+# =============================================================================
+
+[tasks.check-client]
+description = "Compile the lightest blocking client (no executor, no operators)"
+command = "cargo"
+args = ["check", "-p", "ice-rpc", "--no-default-features", "--features", "client"]
+
+[tasks.check-http-threads]
+description = "Compile the REST gateway on the fallback executor"
+command = "cargo"
+args = ["check", "-p", "ice-rpc", "--no-default-features", "--features", "http-threads"]
+
+[tasks.check-http-smol]
+description = "Compile the REST gateway on smol"
+command = "cargo"
+args = ["check", "-p", "ice-rpc", "--no-default-features", "--features", "http-smol"]
+
+[tasks.check-http-tokio]
+description = "Compile the REST gateway on tokio"
+command = "cargo"
+args = ["check", "-p", "ice-rpc", "--no-default-features", "--features", "http-tokio"]
+
+[tasks.check-channels-threads]
+description = "Compile both gateways on the fallback executor"
+command = "cargo"
+args = ["check", "-p", "ice-rpc", "--no-default-features", "--features", "channels-threads"]
+
+[tasks.check-channels-smol]
+description = "Compile both gateways on smol"
+command = "cargo"
+args = ["check", "-p", "ice-rpc", "--no-default-features", "--features", "channels-smol"]
+
+[tasks.check-channels-tokio]
+description = "Compile both gateways on tokio"
+command = "cargo"
+args = ["check", "-p", "ice-rpc", "--no-default-features", "--features", "channels-tokio"]
+
+[tasks.check-full]
+description = "Compile the complete tokio deployment"
+command = "cargo"
+args = ["check", "-p", "ice-rpc", "--no-default-features", "--features", "full"]
+
+[tasks.features-matrix]
+description = "Prove every valid feature combination compiles on its own"
+dependencies = [
+    "check-client",
+    "check-http-threads",
+    "check-http-smol",
+    "check-http-tokio",
+    "check-channels-threads",
+    "check-channels-smol",
+    "check-channels-tokio",
+    "check-full",
+    "rx-test",
+    "rx-test-tokio",
+    "rx-test-smol",
+]
+
+# =============================================================================
 # NODE.JS EXAMPLES (gateway_nodejs)
 # =============================================================================
 

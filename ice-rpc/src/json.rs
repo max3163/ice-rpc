@@ -33,7 +33,7 @@ use rkyv::util::AlignedVec;
 
 use crate::global::Global;
 #[cfg(feature = "json")]
-use crate::transport::PAYLOAD_ALIGNMENT;
+use crate::transport::{PAYLOAD_ALIGNMENT, WireEncode};
 use crate::types::CORRELATION_ID_LEN;
 #[cfg(feature = "json")]
 use crate::types::{EventKind, WireEvent};
@@ -912,16 +912,7 @@ where
     T: serde::de::DeserializeOwned,
     E: serde::de::DeserializeOwned,
     // The exact strategy `rkyv::to_bytes` uses, as in `observable_to_responses`.
-    for<'a> WireEvent<T, E>: rkyv::Serialize<
-            rkyv::rancor::Strategy<
-                rkyv::ser::Serializer<
-                    rkyv::util::AlignedVec,
-                    rkyv::ser::allocator::ArenaHandle<'a>,
-                    rkyv::ser::sharing::Share,
-                >,
-                rkyv::rancor::Error,
-            >,
-        >,
+    WireEvent<T, E>: WireEncode,
 {
     // `object` is owned: the payload is moved into `from_value`, never cloned.
     let Value::Object(mut object) = value else {
@@ -945,7 +936,8 @@ where
     };
     let kind = event.kind();
     // Return the `AlignedVec` itself: the emitter accepts it via `&[u8]`, no copy.
-    rkyv::to_bytes::<rkyv::rancor::Error>(&event)
+    event
+        .to_wire_bytes(AlignedVec::<{ PAYLOAD_ALIGNMENT }>::new())
         .ok()
         .map(|aligned| (kind, aligned))
 }

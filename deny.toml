@@ -1,9 +1,19 @@
+[graph]
+# Check the full dependency graph, optional features included, exactly as the
+# `cargo-deny-action` does in CI. Without this, a licence that only appears behind
+# an optional feature — e.g. `coarsetime` via `trillium-http`, pulled by the
+# HTTP/Channels gateway features — is invisible locally and fails only on CI.
+all-features = true
+
 [advisories]
 unmaintained = "workspace"
 yanked = "deny"
 
 [licenses]
-allow = ["Apache-2.0", "MIT", "BSD-3-Clause", "ISC", "Zlib", "Unicode-3.0", "0BSD", "MPL-2.0"]
+# Permissive licenses only. `BSD-2-Clause` is accepted because `coarsetime` —
+# pulled in transitively by `trillium-http` (the HTTP/Channels gateway
+# features) — is BSD-2-Clause: OSI-approved, FSF-free and Apache-2.0 compatible.
+allow = ["Apache-2.0", "MIT", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Zlib", "Unicode-3.0", "0BSD", "MPL-2.0"]
 
 [bans]
 multiple-versions = "warn"

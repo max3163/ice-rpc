@@ -4,6 +4,9 @@
 #![allow(missing_docs)]
 #![allow(clippy::unwrap_used)]
 
+use std::sync::Mutex;
+use std::time::Duration;
+
 use ice_rpc::{Event, Observable, service};
 
 /// Boots ice-rpc once for the whole test binary.
@@ -13,6 +16,50 @@ use ice_rpc::{Event, Observable, service};
 fn init_global() {
     static GUARD: std::sync::OnceLock<ice_rpc::codegen::ShutdownGuard> = std::sync::OnceLock::new();
     GUARD.get_or_init(ice_rpc::codegen::init_without_ctrl_c);
+}
+
+/// Serializes the **process-global** initialization of the test binary.
+///
+/// `register` and `initialize_all` act on the singleton locator and on the
+/// process-wide channel registry, so two tests must not interleave them: one
+/// test's `initialize_all` seal could otherwise race another's registration.
+/// Only the initialization is serialized; the call phases of the tests stay
+/// concurrent, which is what they exercise.
+fn init_lock() -> &'static Mutex<()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    &LOCK
+}
+
+/// Upper bound of the provider-readiness wait, in 50 ms polls (15 s).
+const READINESS_POLLS: u32 = 300;
+
+/// Registers a provider, initializes the locator, then waits for its channel.
+///
+/// `connected` is the service's generated `is_provider_connected`, which reads the
+/// publisher count of the channel's response direction: it turns `true` only once
+/// the channel thread has opened every port, the request subscriber included. A
+/// fixed sleep used to stand here, which is a guess; the probe waits exactly as
+/// long as the channel thread needs, and fails with a named cause instead of a
+/// 30 s publication timeout when the provider never becomes reachable.
+fn start_provider(register: impl FnOnce(), connected: impl Fn() -> bool) {
+    {
+        let _init = init_lock()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        register();
+        ice_rpc::rt::block_on(ice_rpc::locator().initialize_all()).expect("initialize_all");
+    }
+
+    for _ in 0..READINESS_POLLS {
+        if connected() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!(
+        "the provider's channel never accepted a provider within {} ms",
+        READINESS_POLLS * 50
+    );
 }
 
 #[service("RoundtripService", max_loaned_samples = 64)]
@@ -34,15 +81,13 @@ impl RoundtripService for Impl {
 fn provider_consumer_roundtrip() {
     init_global();
 
-    let locator = ice_rpc::locator();
     let provider = RoundtripServiceProxy::provide(Impl);
-    ice_rpc::rt::block_on(async {
-        locator.register(provider).await;
-        locator.initialize_all().await.expect("initialize_all");
-    });
-
-    // Let the native service thread create the iceoryx2 service.
-    std::thread::sleep(std::time::Duration::from_millis(500));
+    start_provider(
+        || {
+            ice_rpc::rt::block_on(ice_rpc::locator().register(provider));
+        },
+        || RoundtripServiceProxy::is_provider_connected().unwrap_or(false),
+    );
 
     let consumer = RoundtripServiceProxy::consume();
 
@@ -158,13 +203,14 @@ fn consumer_started_before_provider_still_delivers() {
     };
 
     // The provider appears ~500 ms later.
-    std::thread::sleep(std::time::Duration::from_millis(500));
-    let locator = ice_rpc::locator();
+    std::thread::sleep(Duration::from_millis(500));
     let provider = LateProviderServiceProxy::provide(LateImpl);
-    ice_rpc::rt::block_on(async {
-        locator.register(provider).await;
-        locator.initialize_all().await.expect("initialize_all");
-    });
+    start_provider(
+        || {
+            ice_rpc::rt::block_on(ice_rpc::locator().register(provider));
+        },
+        || LateProviderServiceProxy::is_provider_connected().unwrap_or(false),
+    );
 
     let values = caller.join().expect("caller panicked").expect("collect");
     assert_eq!(values, vec![42], "the late provider must answer the call");
@@ -196,15 +242,13 @@ impl LargePayloadService for LargeImpl {
 fn a_large_payload_travels_without_a_configuration_override() {
     init_global();
 
-    let locator = ice_rpc::locator();
     let provider = LargePayloadServiceProxy::provide(LargeImpl);
-    ice_rpc::rt::block_on(async {
-        locator.register(provider).await;
-        locator.initialize_all().await.expect("initialize_all");
-    });
-
-    // Let the native service thread create the iceoryx2 service.
-    std::thread::sleep(std::time::Duration::from_millis(500));
+    start_provider(
+        || {
+            ice_rpc::rt::block_on(ice_rpc::locator().register(provider));
+        },
+        || LargePayloadServiceProxy::is_provider_connected().unwrap_or(false),
+    );
 
     let consumer = LargePayloadServiceProxy::consume();
     // 4 KiB: above the 256-byte default initial slice, so the publisher must grow.

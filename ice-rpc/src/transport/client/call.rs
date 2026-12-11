@@ -541,56 +541,76 @@ where
 
 /// Spends what is left of the provider-wait budget waiting for a provider.
 ///
-/// Where the execution facade has a timer, the wait is an async retry loop: it
-/// sleeps on the executor through [`rt::sleep`](crate::rt::sleep), so an
-/// undelivered call costs a sleeping task — **no thread, no oneshot**. Dropping the
-/// future (a `timeout`, a cancelled task) stops the publication, which is the right
-/// cost for a call nobody waits for anymore.
+/// The offload is chosen from how many calls are already waiting on this channel:
 ///
-/// `rt-none` owns no timer, so there the wait keeps its own thread, exactly as
-/// before: the blocking retry loop sleeps that thread and a oneshot carries the
-/// result back.
+/// - **few waiters** (a loan-limit surge, a handful of concurrent calls): one
+///   dedicated thread runs the blocking retry loop and the caller's task parks on
+///   the result, which keeps the per-call latency of a saturated pipeline low;
+/// - **many waiters** (a burst of undelivered calls): the retry stays on the
+///   executor, so a call costs a sleeping task instead of a thread per call and the
+///   burst cannot exhaust the machine.
+///
+/// `rt-none` owns no executor, so every waiter takes the thread path.
 async fn wait_for_delivery(
     ports: Arc<ConsumerPorts>,
     header: RpcHeader,
     payload: Vec<u8>,
     deadline: Instant,
 ) -> Result<(), RpcError> {
-    #[cfg(any(feature = "tokio", feature = "smol", feature = "rt-async"))]
-    {
-        publish_until_deadline_async(
-            &ports.publisher,
-            &ports.request_service,
-            header,
-            &payload,
-            deadline,
-        )
-        .await
+    /// Decrements the waiter count however the wait ends.
+    struct Waiter(Arc<ConsumerPorts>);
+
+    impl Drop for Waiter {
+        fn drop(&mut self) {
+            self.0.pending_waits.fetch_sub(1, Ordering::Relaxed);
+        }
     }
 
-    #[cfg(not(any(feature = "tokio", feature = "smol", feature = "rt-async")))]
+    /// Above this many concurrent waiters, the executor replaces a thread per call.
+    #[cfg(any(feature = "tokio", feature = "smol", feature = "rt-async"))]
+    const OFFLOAD_THRESHOLD: usize = 64;
+
+    let waiting = ports.pending_waits.fetch_add(1, Ordering::Relaxed) + 1;
+    let _waiter = Waiter(Arc::clone(&ports));
+
+    #[cfg(any(feature = "tokio", feature = "smol", feature = "rt-async"))]
     {
-        let (result_tx, result_rx) = crate::rt::oneshot::channel::<Result<(), RpcError>>();
-        let _thread = crate::rt::spawn_blocking(move || {
-            let published = publish_until_deadline(
+        if waiting > OFFLOAD_THRESHOLD {
+            return publish_until_deadline_async(
                 &ports.publisher,
                 &ports.request_service,
                 header,
                 &payload,
                 deadline,
-            );
-            // The receiver is gone when the caller dropped the future: the sample
-            // is already on the bus, so there is nothing left to report.
-            let _ = result_tx.send(published);
-        });
-        // A panicking thread drops the sender without a result: report a transport
-        // failure instead of hanging the call forever.
-        result_rx.await.unwrap_or_else(|_| {
-            Err(RpcError::TransportError(
-                "the publication thread ended without a result".to_string(),
-            ))
-        })
+            )
+            .await;
+        }
     }
+    #[cfg(not(any(feature = "tokio", feature = "smol", feature = "rt-async")))]
+    let _ = waiting;
+
+    // Few waiters (or no executor): one thread runs the blocking loop and the
+    // caller parks on the result.
+    let (result_tx, result_rx) = crate::rt::oneshot::channel::<Result<(), RpcError>>();
+    let _thread = crate::rt::spawn_blocking(move || {
+        let published = publish_until_deadline(
+            &ports.publisher,
+            &ports.request_service,
+            header,
+            &payload,
+            deadline,
+        );
+        // The receiver is gone when the caller dropped the future: the sample is
+        // already on the bus, so there is nothing left to report.
+        let _ = result_tx.send(published);
+    });
+    // A panicking thread drops the sender without a result: report a transport
+    // failure instead of hanging the call forever.
+    result_rx.await.unwrap_or_else(|_| {
+        Err(RpcError::TransportError(
+            "the publication thread ended without a result".to_string(),
+        ))
+    })
 }
 
 /// Serializes `request` into the thread's buffer and sends it as a one-way call.

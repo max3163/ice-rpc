@@ -1,7 +1,7 @@
 //! Ports of the channels this process consumes, and their process-wide cache.
 
 use std::collections::HashMap;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, AtomicUsize};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -45,6 +45,12 @@ pub(super) struct ConsumerPorts {
     pub(super) request_notifier: IoxNotifier,
     /// Handlers of the calls in flight, keyed by correlation id.
     pub(super) handlers: Mutex<HandlerMap>,
+    /// Calls currently waiting for a provider or a loan slot on this channel.
+    ///
+    /// The wait path picks its offload from this count (see `wait_for_delivery`):
+    /// few waiters keep a dedicated thread for a low per-call latency, many stay on
+    /// the executor so a burst cannot spawn a thread per call.
+    pub(super) pending_waits: AtomicUsize,
     /// Coalescing window of the provider wake-ups.
     pub(super) last_request_notify: Coalescer,
     /// Per-channel monotonic publication counter, stamped into
@@ -225,6 +231,7 @@ fn open_consumer_ports(channel: &str) -> Result<Arc<ConsumerPorts>, RpcError> {
         publisher,
         request_notifier,
         handlers: Mutex::new(crate::hash::FastMap::default()),
+        pending_waits: AtomicUsize::new(0),
         last_request_notify: Coalescer::new(),
         seq: AtomicU64::new(0),
     });

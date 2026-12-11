@@ -206,6 +206,9 @@ env_logger = { version = "0.11", default-features = false, features = [
     "humantime",
 ] }
 pollster = "1.0"
+# Property-based tests (see `docs/adr-proptest.md`). Dev-only: never linked into
+# a provider or a consumer binary.
+proptest = { workspace = true }
 criterion = "0.8"
 # The examples still demonstrate a Tokio application; the core crate itself
 # remains runtime-agnostic.

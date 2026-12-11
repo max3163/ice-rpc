@@ -745,3 +745,73 @@ mod correlation_id_parsing {
         assert!(parse_correlation_id("deadbee-fcafebabe").is_none());
     }
 }
+
+/// Property-based tests of the correlation-id grammar and the name hashes.
+/// See `docs/adr-proptest.md`.
+#[cfg(test)]
+mod proptests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        /// Any eight-byte id survives a format-then-parse roundtrip.
+        #[test]
+        fn fmt_then_parse_roundtrips(bits in any::<u64>()) {
+            let cid = bits.to_be_bytes();
+            prop_assert_eq!(parse_correlation_id(&fmt_correlation_id(&cid)), Some(cid));
+        }
+
+        /// The formatted form is always the compact `xxxxxxxx-xxxxxxxx` shape:
+        /// fixed length, one dash at index 8, hexadecimal everywhere else.
+        #[test]
+        fn formatted_form_shape(bits in any::<u64>()) {
+            let text = fmt_correlation_id(&bits.to_be_bytes());
+            prop_assert_eq!(text.len(), 17);
+            let bytes = text.as_bytes();
+            prop_assert_eq!(bytes[8], b'-');
+            let shape_is_hex = bytes
+                .iter()
+                .enumerate()
+                .all(|(i, b)| i == 8 || b.is_ascii_hexdigit());
+            prop_assert!(shape_is_hex);
+        }
+
+        /// The undashed form a JavaScript caller may hold parses to the same id.
+        #[test]
+        fn undashed_form_parses(bits in any::<u64>()) {
+            let cid = bits.to_be_bytes();
+            let undashed: String = fmt_correlation_id(&cid)
+                .chars()
+                .filter(|c| *c != '-')
+                .collect();
+            prop_assert_eq!(parse_correlation_id(&undashed), Some(cid));
+        }
+
+        /// Whatever text parses, its canonical form parses back to the same id:
+        /// `parse` never returns a partially reconstructed value.
+        #[test]
+        fn a_parsed_id_is_canonical(text in "\\PC{0,24}") {
+            if let Some(cid) = parse_correlation_id(&text) {
+                prop_assert_eq!(
+                    parse_correlation_id(&fmt_correlation_id(&cid)),
+                    Some(cid)
+                );
+            }
+        }
+
+        /// Any length other than the two documented ones is rejected outright.
+        #[test]
+        fn rejects_every_other_length(text in "\\PC{0,32}") {
+            prop_assume!(text.len() != 16 && text.len() != 17);
+            prop_assert!(parse_correlation_id(&text).is_none());
+        }
+
+        /// Service and method ids are the same FNV-1a of the name, and are
+        /// deterministic: two runs on the same name agree.
+        #[test]
+        fn name_ids_are_deterministic_and_shared(name in any::<String>()) {
+            prop_assert_eq!(service_id_of(&name), method_id_of(&name));
+            prop_assert_eq!(service_id_of(&name), service_id_of(&name.clone()));
+        }
+    }
+}

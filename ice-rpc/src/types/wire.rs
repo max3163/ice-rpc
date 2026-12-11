@@ -156,3 +156,80 @@ mod tests {
         }
     }
 }
+
+/// Property-based tests: the wire invariants that must hold for **every** event.
+/// See `docs/adr-proptest.md`.
+#[cfg(test)]
+mod proptests {
+    use super::*;
+    use proptest::prelude::*;
+
+    /// Any technical error, across all its variants.
+    fn arb_rpc_error() -> impl Strategy<Value = RpcError> {
+        prop_oneof![
+            Just(RpcError::SerializationError),
+            any::<String>().prop_map(RpcError::TransportError),
+            Just(RpcError::Timeout),
+            Just(RpcError::Cancelled),
+            any::<String>().prop_map(RpcError::Internal),
+            any::<String>().prop_map(RpcError::ProtocolMismatch),
+            any::<String>().prop_map(RpcError::UnknownMethod),
+            any::<String>().prop_map(RpcError::UnknownService),
+            (any::<u16>(), any::<u16>()).prop_map(|(expected, actual)| {
+                RpcError::IncompatibleVersion { expected, actual }
+            }),
+        ]
+    }
+
+    /// Any wire event the transport may carry.
+    fn arb_wire_event() -> impl Strategy<Value = WireEvent<i32, String>> {
+        prop_oneof![
+            any::<i32>().prop_map(WireEvent::Next),
+            Just(WireEvent::Complete),
+            any::<i32>().prop_map(WireEvent::CompleteWith),
+            any::<String>().prop_map(WireEvent::Error),
+            arb_rpc_error().prop_map(WireEvent::RpcError),
+        ]
+    }
+
+    /// A user-facing event whose conversion to the wire is lossless: every
+    /// variant except `Empty` (which is a pull-side artefact, not a wire event).
+    fn arb_event() -> impl Strategy<Value = Event<i32, String>> {
+        prop_oneof![
+            any::<i32>().prop_map(Event::Next),
+            Just(Event::Complete),
+            any::<String>().prop_map(|e| Event::Error(ObservableError::Business(e))),
+            arb_rpc_error().prop_map(|e| Event::Error(ObservableError::Technical(e))),
+        ]
+    }
+
+    proptest! {
+        /// The rkyv representation is transparent: encode then decode yields the
+        /// exact same event, for every variant.
+        #[test]
+        fn wire_event_rkyv_roundtrip(event in arb_wire_event()) {
+            let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&event)
+                .expect("every wire event is encodable");
+            let decoded = rkyv::from_bytes::<WireEvent<i32, String>, rkyv::rancor::Error>(&bytes)
+                .expect("what was just encoded must decode");
+            prop_assert_eq!(decoded, event);
+        }
+
+        /// `From<Event>` followed by `normalize_wire_event` reproduces the same
+        /// event, for every event that is meaningful on the wire.
+        #[test]
+        fn from_then_normalize_is_the_identity(event in arb_event()) {
+            let (first, follow_up) = normalize_wire_event(WireEvent::from(event.clone()));
+            let mut produced = vec![first];
+            produced.extend(follow_up);
+            prop_assert_eq!(produced, vec![event]);
+        }
+
+        /// The stamped kind and the event's own terminal flag never disagree: an
+        /// observer that trusts `kind()` classifies the event correctly.
+        #[test]
+        fn kind_and_terminal_flag_agree(event in arb_wire_event()) {
+            prop_assert_eq!(event.kind().is_terminal(), event.is_terminal());
+        }
+    }
+}

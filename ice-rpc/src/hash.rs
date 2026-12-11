@@ -246,3 +246,67 @@ mod tests {
         assert_eq!(ids.get(&3), Some(&9));
     }
 }
+
+/// Property-based tests: the invariants that must hold for **every** input, not
+/// just the examples above. See `docs/adr-proptest.md`.
+#[cfg(test)]
+mod proptests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        /// Hashing is a function of its input: the same bytes always produce the
+        /// same digest, run to run.
+        #[test]
+        fn fx_is_deterministic(bytes in proptest::collection::vec(any::<u8>(), 0..64)) {
+            let mut a = FxHasher::default();
+            let mut b = FxHasher::default();
+            a.write(&bytes);
+            b.write(&bytes);
+            prop_assert_eq!(a.finish(), b.finish());
+        }
+
+        /// The `u32` integer write is the same round as writing its little-endian
+        /// bytes: the narrow path is not a separate algorithm.
+        #[test]
+        fn fx_u32_write_matches_its_byte_form(value in any::<u32>()) {
+            let mut narrow = FxHasher::default();
+            narrow.write_u32(value);
+            let mut bytes = FxHasher::default();
+            bytes.write(&value.to_le_bytes());
+            prop_assert_eq!(narrow.finish(), bytes.finish());
+        }
+
+        /// Same for the `u64` write, which is the zero-copy correlation-id word.
+        #[test]
+        fn fx_u64_write_matches_its_byte_form(value in any::<u64>()) {
+            let mut wide = FxHasher::default();
+            wide.write_u64(value);
+            let mut bytes = FxHasher::default();
+            bytes.write(&value.to_le_bytes());
+            prop_assert_eq!(wide.finish(), bytes.finish());
+        }
+
+        /// The hasher is total over arbitrary byte slices: no length, no content
+        /// can make it panic.
+        #[test]
+        fn fx_never_panics_on_arbitrary_bytes(
+            bytes in proptest::collection::vec(any::<u8>(), 0..256)
+        ) {
+            let mut hasher = FxHasher::default();
+            hasher.write(&bytes);
+            let _ = hasher.finish();
+        }
+
+        /// The identity hasher returns the `u32` key unchanged for any value, and
+        /// a byte write never disturbs it.
+        #[test]
+        fn identity_returns_its_u32_key(value in any::<u32>()) {
+            let mut hasher = IdentityHasher::default();
+            hasher.write_u32(value);
+            prop_assert_eq!(hasher.finish(), u64::from(value));
+            hasher.write(b"ignored");
+            prop_assert_eq!(hasher.finish(), u64::from(value));
+        }
+    }
+}

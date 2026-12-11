@@ -524,6 +524,33 @@ command = "cargo"
 args = ["clippy", "-p", "ice-rpc-rx", "--all-targets"]
 
 # =============================================================================
+# PROPERTY-BASED TESTS (proptest)
+#
+# Runs only the `proptests` modules, in both crates. The number of generated
+# cases is the `PROPTEST_CASES` environment variable (default: proptest's own);
+# the CI sets it low to bound the run:
+#   cargo make proptest --env PROPTEST_CASES=64
+# See `docs/adr-proptest.md`.
+# =============================================================================
+
+[tasks.proptest]
+description = "Run the property-based tests of both crates"
+dependencies = ["proptest-ice-rpc", "proptest-ice-rpc-rx"]
+
+# `channels-tokio` is what compiles the `channels_gateway` module (and hence the
+# Phoenix grammar properties); the hash, wire and header properties need no
+# special feature and run under this build too.
+[tasks.proptest-ice-rpc]
+description = "Run ice-rpc property-based tests"
+command = "cargo"
+args = ["test", "-p", "ice-rpc", "--lib", "--features", "channels-tokio", "--", "proptests"]
+
+[tasks.proptest-ice-rpc-rx]
+description = "Run ice-rpc-rx operator-law property-based tests"
+command = "cargo"
+args = ["test", "-p", "ice-rpc-rx", "--lib", "--", "proptests"]
+
+# =============================================================================
 # FEATURE MATRIX
 #
 # One strict row per valid deployment shape: `--no-default-features` is what

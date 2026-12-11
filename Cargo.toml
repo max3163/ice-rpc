@@ -146,3 +146,10 @@ iceoryx2 = { version = "0.10.1", default-features = false, features = ["std"] }
 # `SignalHandler` (the `WaitSet` termination path) and the `shm_open` marker
 # sweep. Used by `ice-rpc` and by `ice-rpc-monitor`'s shutdown bridge.
 iceoryx2-bb-posix = "0.10.1"
+# Property-based testing, **dev-only** (declared here, in `[dev-dependencies]`
+# of the crates that use it, never as a normal dependency). `default-features =
+# false` with `std` drops the `fork` runner, hence `rusty-fork`/`tempfile`/
+# `wait-timeout`: the properties need generation and shrinking, not a forked
+# timeout. See `docs/adr-proptest.md` for the decision and the measured impact
+# on the dependency tree.
+proptest = { version = "1", default-features = false, features = ["std"] }

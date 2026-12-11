@@ -93,5 +93,9 @@ mod test_support;
 #[cfg(test)]
 mod conformance;
 
+/// Property-based tests of the operator laws (see `docs/adr-proptest.md`).
+#[cfg(test)]
+mod proptests;
+
 #[cfg(test)]
 mod tests;

@@ -107,3 +107,6 @@ smol = { version = "2", optional = true }
 
 [dev-dependencies]
 pollster = "1.0"
+# Property-based tests of the operator laws (see `docs/adr-proptest.md`).
+# Dev-only: never linked into a deployment.
+proptest = { workspace = true }

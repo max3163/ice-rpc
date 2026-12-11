@@ -112,3 +112,102 @@ fn call_errors_map_to_the_stable_codes() {
         assert_eq!(map_call_error(&error), (code, "x"));
     }
 }
+
+/// Property-based tests of the Phoenix grammar the gateway enforces on the
+/// wire. See `docs/adr-proptest.md`.
+#[cfg(test)]
+mod proptests {
+    use super::*;
+    use proptest::prelude::*;
+
+    /// The characters the Phoenix `ref` grammar admits.
+    const ALLOWED: &str = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ._:-";
+
+    fn allowed_char() -> impl Strategy<Value = char> {
+        proptest::sample::select(ALLOWED.chars().collect::<Vec<_>>())
+    }
+
+    fn allowed_string(min: usize, max: usize) -> impl Strategy<Value = String> {
+        proptest::collection::vec(allowed_char(), min..=max)
+            .prop_map(|chars| chars.into_iter().collect())
+    }
+
+    /// A JSON value, recursive but bounded, used as arbitrary call arguments.
+    fn arb_json() -> impl Strategy<Value = Value> {
+        let leaf = prop_oneof![
+            Just(Value::Null),
+            any::<bool>().prop_map(Value::Bool),
+            any::<i64>().prop_map(|n| Value::Number(n.into())),
+            any::<String>().prop_map(Value::String),
+        ];
+        leaf.prop_recursive(4, 64, 8, |inner| {
+            prop_oneof![
+                proptest::collection::vec(inner.clone(), 0..4).prop_map(Value::Array),
+                proptest::collection::vec((any::<String>(), inner), 0..4).prop_map(|pairs| {
+                    let mut map = serde_json::Map::new();
+                    for (key, value) in pairs {
+                        map.insert(key, value);
+                    }
+                    Value::Object(map)
+                }),
+            ]
+        })
+    }
+
+    proptest! {
+        /// Any non-empty string over the documented alphabet, up to 64 bytes,
+        /// is a valid `ref`.
+        #[test]
+        fn valid_ref_accepts_the_alphabet(reference in allowed_string(1, 64)) {
+            prop_assert!(valid_ref(&reference));
+        }
+
+        /// Beyond 64 bytes, an otherwise-valid alphabet is rejected.
+        #[test]
+        fn valid_ref_rejects_over_long(reference in allowed_string(65, 200)) {
+            prop_assert!(!valid_ref(&reference));
+        }
+
+        /// A single disallowed byte anywhere makes the whole `ref` invalid,
+        /// whatever surrounds it.
+        #[test]
+        fn valid_ref_rejects_a_disallowed_character(
+            prefix in allowed_string(0, 20),
+            bad in proptest::sample::select(vec!['/', ' ', '\n', '\t', '#', '"']),
+            suffix in allowed_string(0, 20),
+        ) {
+            let mut reference = prefix;
+            reference.push(bad);
+            reference.push_str(&suffix);
+            prop_assert!(!valid_ref(&reference));
+        }
+
+        /// `valid_topic` is exactly "non-empty and within the byte bound", for
+        /// every input and every bound.
+        #[test]
+        fn valid_topic_matches_its_definition(topic in any::<String>(), max in 0usize..400) {
+            let expected = !topic.is_empty() && topic.len() <= max;
+            prop_assert_eq!(valid_topic(&topic, max), expected);
+        }
+
+        /// A `call` payload with a non-empty method and any JSON arguments
+        /// parses back to exactly that method and those arguments.
+        #[test]
+        fn call_request_roundtrips_method_and_args(
+            method in ".{1,32}",
+            args in arb_json(),
+        ) {
+            let payload = json!({ "method": method, "args": args });
+            let request = CallRequest::parse(&payload).expect("a well-formed payload parses");
+            prop_assert_eq!(request.method, method);
+            prop_assert_eq!(request.args, args);
+        }
+
+        /// A payload whose method is empty (or absent) is always refused.
+        #[test]
+        fn call_request_refuses_an_empty_method(args in arb_json()) {
+            let payload = json!({ "method": "", "args": args });
+            prop_assert!(CallRequest::parse(&payload).is_err());
+        }
+    }
+}

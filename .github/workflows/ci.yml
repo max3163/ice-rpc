@@ -54,6 +54,18 @@ jobs:
       - name: Test (workspace, default mode)
         run: cargo test --workspace --exclude gateway-nodejs --exclude ice-rpc-nodejs
 
+      # Property-based tests (see `docs/adr-proptest.md`). `PROPTEST_CASES` keeps
+      # the generated case count small enough for CI; the failing case, if any,
+      # is written to `proptest-regressions/` and replayed first on the next run.
+      # `ice-rpc` needs `channels-tokio` for the Phoenix grammar properties: the
+      # `channels_gateway` module is feature-gated.
+      - name: Property-based tests (proptest)
+        env:
+          PROPTEST_CASES: "64"
+        run: |
+          cargo test -p ice-rpc --lib --features channels-tokio -- proptests
+          cargo test -p ice-rpc-rx --lib -- proptests
+
       # One full mode per host runtime. The facade, and the operators that need
       # it (`delay`, `timeout`, `subscribe`), live in `ice-rpc-rx`, which drives
       # itself through `rt::test_block_on`; `ice-rpc` is tested under the same

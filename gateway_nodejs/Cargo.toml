@@ -1,7 +1,7 @@
 [package]
 name = "gateway-nodejs"
 version.workspace = true
-# The workspace floor (1.97, imposed by `trillium-http` 1.7.2 through the optional
+# The workspace floor (1.98, imposed by `trillium-http` 1.8.x through the optional
 # `http` features) already covers the 1.88 the napi family needs, so no local
 # override is required.
 rust-version.workspace = true

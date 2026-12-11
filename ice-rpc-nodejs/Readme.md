@@ -23,7 +23,7 @@ flowchart LR
 
 ## Requirements
 
-- Rust **1.97** or newer (the workspace floor).
+- Rust **1.98** or newer (the workspace floor).
 - Node.js **22.13** or newer (`@napi-rs/cli` needs it; the addon is built with
   `napi4`/`napi8`).
 

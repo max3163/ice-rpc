@@ -9,12 +9,14 @@
 //! # No wait inside a poll
 //!
 //! A request waits for its provider and a response for its consumer, both with a
-//! retry loop that sleeps between attempts. That wait may not happen inside a
+//! retry loop that waits between attempts. That wait may not happen inside a
 //! future's `poll`: it would hold the executor thread for the whole deadline. The
-//! loop is therefore reachable two ways — [`publish_until_delivered`] for a caller
-//! that owns its thread anyway, and [`publish_until_deadline`] for the async call
-//! path, which makes one inline attempt ([`first_attempt`]) and only then offloads
-//! what is left of the budget. Neither entry point sleeps on the thread that polls.
+//! loop is therefore reachable three ways — [`publish_until_delivered`] and
+//! [`publish_until_deadline`] for a caller that owns its thread anyway (the
+//! blocking call, and a response publication), and [`publish_until_deadline_async`]
+//! for the async call path, which makes one inline attempt ([`first_attempt`]) and
+//! only then waits on the executor through [`rt::sleep`](crate::rt::sleep). No entry
+//! point sleeps on the thread that polls.
 
 use std::time::{Duration, Instant};
 
@@ -57,11 +59,12 @@ pub(super) fn publish_until_delivered(
     )
 }
 
-/// The same loop, with a **deadline** instead of a fresh timeout.
+/// The same blocking loop, with a **deadline** instead of a fresh timeout.
 ///
-/// Used by a caller that already made one attempt inline (`first_attempt`, on the
-/// async call path): the budget starts when the call starts, so the offloaded
-/// wait spends what is left of it rather than restarting the clock.
+/// Used by a caller that owns its thread and already made one attempt inline: the
+/// blocking call, and the `rt-none` fallback of the async wait. The budget starts
+/// when the call starts, so the wait spends what is left of it rather than
+/// restarting the clock.
 pub(super) fn publish_until_deadline(
     publisher: &IoxPublisher,
     service: &IoxPubSub,
@@ -148,7 +151,58 @@ fn publish_until_delivered_with(
     )
 }
 
-/// Retry loop behind both entry points.
+/// One decision of the retrying publication loop.
+///
+/// Shared by the blocking loop ([`publish_until_deadline_with`]) and the async one
+/// ([`publish_until_deadline_async`]) so the two cannot drift: they differ only in
+/// **how** they wait ([`backoff`] sleeps a thread, [`backoff_async`] sleeps a
+/// future), never in **what** they decide.
+enum PublishStep {
+    /// At least one subscriber received the sample.
+    Delivered,
+    /// Nothing delivered yet, and the deadline has not passed: wait, then retry.
+    Wait,
+    /// Nothing delivered and the deadline has passed: fail with this error.
+    Failed(RpcError),
+}
+
+/// Makes **one** decision of the retrying loop, without waiting.
+fn publish_step(
+    publisher: &IoxPublisher,
+    service: &IoxPubSub,
+    header: RpcHeader,
+    payload: &[u8],
+    deadline: Instant,
+) -> Result<PublishStep, RpcError> {
+    if service.dynamic_config().number_of_subscribers() == 0 {
+        if Instant::now() >= deadline {
+            return Ok(PublishStep::Failed(RpcError::TransportError(
+                "no subscriber connected (is the provider running?)".to_string(),
+            )));
+        }
+        return Ok(PublishStep::Wait);
+    }
+
+    match try_publish_attempt(publisher, header, payload)? {
+        PublishAttempt::Delivered(true) => Ok(PublishStep::Delivered),
+        // Subscriber connected but buffer full: backpressure, not a missing peer.
+        PublishAttempt::Delivered(false) if Instant::now() >= deadline => {
+            Ok(PublishStep::Failed(RpcError::TransportError(
+                "delivery refused: the subscriber buffer stayed full".to_string(),
+            )))
+        }
+        PublishAttempt::Delivered(false) => Ok(PublishStep::Wait),
+        // Every loan slot is in flight: wait for one to be released, unless the
+        // deadline has already passed.
+        PublishAttempt::LoanLimitReached if Instant::now() >= deadline => {
+            Ok(PublishStep::Failed(loan_limit_error(publisher)))
+        }
+        PublishAttempt::LoanLimitReached => Ok(PublishStep::Wait),
+    }
+}
+
+/// Blocking retry loop behind [`publish_until_delivered`] and
+/// [`publish_until_deadline`].
 fn publish_until_deadline_with(
     publisher: &IoxPublisher,
     service: &IoxPubSub,
@@ -163,36 +217,11 @@ fn publish_until_deadline_with(
         if is_shutdown() {
             return Err(RpcError::Cancelled);
         }
-
-        if service.dynamic_config().number_of_subscribers() == 0 {
-            if Instant::now() >= deadline {
-                return Err(RpcError::TransportError(
-                    "no subscriber connected (is the provider running?)".to_string(),
-                ));
-            }
-            backoff(&mut attempts)?;
-            continue;
+        match publish_step(publisher, service, header, payload, deadline)? {
+            PublishStep::Delivered => return Ok(()),
+            PublishStep::Failed(error) => return Err(error),
+            PublishStep::Wait => backoff(&mut attempts)?,
         }
-
-        match try_publish_attempt(publisher, header, payload)? {
-            PublishAttempt::Delivered(true) => return Ok(()),
-            // Subscriber connected but buffer full: backpressure, not a missing peer.
-            PublishAttempt::Delivered(false) => {
-                if Instant::now() >= deadline {
-                    return Err(RpcError::TransportError(
-                        "delivery refused: the subscriber buffer stayed full".to_string(),
-                    ));
-                }
-            }
-            // Every loan slot is in flight: wait for one to be released, unless the
-            // deadline has already passed.
-            PublishAttempt::LoanLimitReached => {
-                if Instant::now() >= deadline {
-                    return Err(loan_limit_error(publisher));
-                }
-            }
-        }
-        backoff(&mut attempts)?;
     }
 }
 
@@ -218,6 +247,81 @@ fn backoff(attempts: &mut u32) -> Result<(), RpcError> {
     }
     std::thread::sleep(PUBLISH_RETRY_SLEEP);
     Ok(())
+}
+
+/// The async twin of [`backoff`]: a cooperative yield, then an `rt::sleep`.
+///
+/// Only compiled where the execution facade has a timer — `rt-none` has none, and a
+/// pending wait there keeps its own thread (see [`publish_until_deadline`]). The
+/// termination check stays, so Ctrl+C is honoured between two waits exactly as on
+/// the blocking path; a cooperative yield keeps the burst phase from spending a
+/// system timer, mirroring the spin budget of [`backoff`].
+#[cfg(any(feature = "tokio", feature = "smol", feature = "rt-async"))]
+async fn backoff_async(attempts: &mut u32) -> Result<(), RpcError> {
+    if *attempts < PUBLISH_SPIN_ATTEMPTS {
+        *attempts += 1;
+        futures_lite::future::yield_now().await;
+        return Ok(());
+    }
+
+    if SignalHandler::termination_requested() {
+        crate::request_shutdown();
+        return Err(RpcError::Cancelled);
+    }
+    crate::rt::sleep(PUBLISH_RETRY_SLEEP).await;
+    Ok(())
+}
+
+/// Async retry loop behind the async call path: same decisions as
+/// [`publish_until_deadline`], but the wait is an `rt::sleep` on the executor.
+///
+/// This is what keeps an undelivered async call off a dedicated thread: the retry
+/// costs a sleeping task, not an OS thread and not a oneshot. Dropping the future
+/// (a `timeout`, a cancelled task) stops the publication, which is the right cost
+/// for a call nobody waits for anymore.
+#[cfg(any(feature = "tokio", feature = "smol", feature = "rt-async"))]
+pub(super) async fn publish_until_deadline_async(
+    publisher: &IoxPublisher,
+    service: &IoxPubSub,
+    header: RpcHeader,
+    payload: &[u8],
+    deadline: Instant,
+) -> Result<(), RpcError> {
+    publish_until_deadline_async_with(
+        publisher,
+        service,
+        header,
+        payload,
+        deadline,
+        shutdown_requested,
+    )
+    .await
+}
+
+/// Testable form of [`publish_until_deadline_async`]: an injectable shutdown probe
+/// so a unit test does not observe the process-wide token cancelled by another
+/// test — the same seam the blocking loop already offers.
+#[cfg(any(feature = "tokio", feature = "smol", feature = "rt-async"))]
+async fn publish_until_deadline_async_with(
+    publisher: &IoxPublisher,
+    service: &IoxPubSub,
+    header: RpcHeader,
+    payload: &[u8],
+    deadline: Instant,
+    is_shutdown: impl Fn() -> bool,
+) -> Result<(), RpcError> {
+    let mut attempts: u32 = 0;
+
+    loop {
+        if is_shutdown() {
+            return Err(RpcError::Cancelled);
+        }
+        match publish_step(publisher, service, header, payload, deadline)? {
+            PublishStep::Delivered => return Ok(()),
+            PublishStep::Failed(error) => return Err(error),
+            PublishStep::Wait => backoff_async(&mut attempts).await?,
+        }
+    }
 }
 
 /// Publishes one sample **once**, and never waits for anything.
@@ -431,6 +535,68 @@ mod tests {
             RpcError::TransportError(message) => {
                 assert!(message.contains("loan limit"), "{message}");
                 assert!(message.contains('1'), "{message}");
+            }
+            other => panic!("expected a transport error, got {other:?}"),
+        }
+    }
+
+    /// The async loop publishes once a subscriber is attached, exactly like the
+    /// blocking one — the two share [`publish_step`], so only the wait differs.
+    #[cfg(any(feature = "tokio", feature = "smol", feature = "rt-async"))]
+    #[test]
+    fn publish_until_deadline_async_delivers_with_a_subscriber() {
+        let node = shared_node().expect("the process node");
+        let channel = format!("UnitAsyncPublish{}", std::process::id());
+        let service = open_service(&node, &channel, REQUEST_SUFFIX, OpenMode::CreateOrOpen)
+            .expect("the channel is created");
+        let _subscriber = service.subscriber_builder().create().expect("a subscriber");
+        let publisher = service
+            .publisher_builder()
+            .initial_max_slice_len(DEFAULT_MAX_SLICE_LEN)
+            .create()
+            .expect("a publisher");
+
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let result = crate::rt::test_block_on(publish_until_deadline_async_with(
+            &publisher,
+            &service,
+            RpcHeader::default(),
+            b"data",
+            deadline,
+            || false,
+        ));
+        assert!(result.is_ok(), "the async loop must deliver: {result:?}");
+    }
+
+    /// With no provider, the async loop runs out its budget and reports the same
+    /// "no subscriber" error the blocking loop does — no thread, just a sleeping
+    /// task.
+    #[cfg(any(feature = "tokio", feature = "smol", feature = "rt-async"))]
+    #[test]
+    fn publish_until_deadline_async_fails_without_a_provider_at_the_deadline() {
+        let node = shared_node().expect("the process node");
+        let channel = format!("UnitAsyncNoProvider{}", std::process::id());
+        let service = open_service(&node, &channel, REQUEST_SUFFIX, OpenMode::CreateOrOpen)
+            .expect("the channel is created");
+        let publisher = service
+            .publisher_builder()
+            .initial_max_slice_len(DEFAULT_MAX_SLICE_LEN)
+            .create()
+            .expect("a publisher");
+
+        let deadline = Instant::now() + Duration::from_millis(50);
+        let err = crate::rt::test_block_on(publish_until_deadline_async_with(
+            &publisher,
+            &service,
+            RpcHeader::default(),
+            b"data",
+            deadline,
+            || false,
+        ))
+        .expect_err("no provider connects before the deadline");
+        match err {
+            RpcError::TransportError(message) => {
+                assert!(message.contains("no subscriber"), "{message}");
             }
             other => panic!("expected a transport error, got {other:?}"),
         }

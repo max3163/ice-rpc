@@ -15,6 +15,8 @@ use crate::types::{
     WireEvent, normalize_wire_event, unbounded_channel,
 };
 
+#[cfg(any(feature = "tokio", feature = "smol", feature = "rt-async"))]
+use super::super::publish::publish_until_deadline_async;
 use super::super::publish::{FirstAttempt, first_attempt, publish_one_way, publish_until_deadline};
 use super::super::{PAYLOAD_ALIGNMENT, REQUEST_SCRATCH_CAPACITY, WireDecode};
 use super::dispatch::{ResponseHandler, publish_cancel, release_handler};
@@ -464,38 +466,58 @@ where
     }
 }
 
-/// Spends what is left of the provider-wait budget on a blocking thread.
+/// Spends what is left of the provider-wait budget waiting for a provider.
 ///
-/// The wait is a retry loop that sleeps between attempts, so it cannot run on the
-/// thread that polls: a future must never park an executor worker for a deadline.
-/// The thread exists only when the inline attempt could not deliver, and it ends at
-/// the deadline or on a shutdown request, exactly like the inline loop.
+/// Where the execution facade has a timer, the wait is an async retry loop: it
+/// sleeps on the executor through [`rt::sleep`](crate::rt::sleep), so an
+/// undelivered call costs a sleeping task — **no thread, no oneshot**. Dropping the
+/// future (a `timeout`, a cancelled task) stops the publication, which is the right
+/// cost for a call nobody waits for anymore.
+///
+/// `rt-none` owns no timer, so there the wait keeps its own thread, exactly as
+/// before: the blocking retry loop sleeps that thread and a oneshot carries the
+/// result back.
 async fn wait_for_delivery(
     ports: Arc<ConsumerPorts>,
     header: RpcHeader,
     payload: Vec<u8>,
     deadline: Instant,
 ) -> Result<(), RpcError> {
-    let (result_tx, result_rx) = crate::rt::oneshot::channel::<Result<(), RpcError>>();
-    let _thread = crate::rt::spawn_blocking(move || {
-        let published = publish_until_deadline(
+    #[cfg(any(feature = "tokio", feature = "smol", feature = "rt-async"))]
+    {
+        publish_until_deadline_async(
             &ports.publisher,
             &ports.request_service,
             header,
             &payload,
             deadline,
-        );
-        // The receiver is gone when the caller dropped the future: the sample is
-        // already on the bus, so there is nothing left to report.
-        let _ = result_tx.send(published);
-    });
-    // A panicking thread drops the sender without a result: report a transport
-    // failure instead of hanging the call forever.
-    result_rx.await.unwrap_or_else(|_| {
-        Err(RpcError::TransportError(
-            "the publication thread ended without a result".to_string(),
-        ))
-    })
+        )
+        .await
+    }
+
+    #[cfg(not(any(feature = "tokio", feature = "smol", feature = "rt-async")))]
+    {
+        let (result_tx, result_rx) = crate::rt::oneshot::channel::<Result<(), RpcError>>();
+        let _thread = crate::rt::spawn_blocking(move || {
+            let published = publish_until_deadline(
+                &ports.publisher,
+                &ports.request_service,
+                header,
+                &payload,
+                deadline,
+            );
+            // The receiver is gone when the caller dropped the future: the sample
+            // is already on the bus, so there is nothing left to report.
+            let _ = result_tx.send(published);
+        });
+        // A panicking thread drops the sender without a result: report a transport
+        // failure instead of hanging the call forever.
+        result_rx.await.unwrap_or_else(|_| {
+            Err(RpcError::TransportError(
+                "the publication thread ended without a result".to_string(),
+            ))
+        })
+    }
 }
 
 /// Serializes `request` into the thread's buffer and sends it as a one-way call.

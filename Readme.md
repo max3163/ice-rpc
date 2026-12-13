@@ -433,7 +433,7 @@ in iceoryx2's `user_header`: a plain `#[repr(C)] ZeroCopySend` struct copied in
 place by the bus, so it costs no serialization and no allocation.
 
 | Field                 | Type       | Contents                                                                                                                       |
-| --------------------- | ---------- | -------------------------------------------------------------------------------------------------------------------- |
+| --------------------- | ---------- | ------------------------------------------------------------------------------------------------------------------------------ |
 | `correlation_id`      | `[u8; 8]`  | 32-bit process id ++ 32-bit counter; identifies one in-flight call                                                             |
 | `timestamp_ns`        | `u64`      | emission time (ns since the Unix epoch), stamped by the emitter                                                                |
 | `seq`                 | `u64`      | per-publisher, per-channel monotonic sample counter, read by the observer to count the samples **it** missed                   |
@@ -618,7 +618,7 @@ sequenceDiagram
 ```
 
 | Step                   | Byte copy                         | What happens                                                                                                                                                                                                                                                                                                                                                                                                         |
-| ---------------------- | --------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| ---------------------- | --------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Build the value        | none                              | the caller builds its owned args, or the service builds its return value. Not a transport cost                                                                                                                                                                                                                                                                                                                       |
 | Encode                 | **no copy**, but serialization    | `rkyv` walks the value into a reusable `AlignedVec` with `to_bytes_in`. A request uses the **thread-local** [`REQUEST_SCRATCH`](ice-rpc/src/transport/client/call.rs:291) — one allocation per thread, reused by every later call; a response uses the scratch [`observable_to_responses`](ice-rpc/src/transport/bridge.rs:160) owns — **one allocation per response stream**, reused for every event of that stream |
 | Publish                | **one copy of the whole payload** | [`try_publish`](ice-rpc/src/transport/publish.rs:96) loans a sample and `write_from_slice`s the archive into it: this is where the bytes enter shared memory. The `RpcHeader` rides in the sample's `user_header`, not in the payload                                                                                                                                                                                |
@@ -1604,6 +1604,7 @@ The project version lives in a single place: the `[workspace.package]` section o
 
 - [`cargo-make`](https://github.com/sagiegurari/cargo-make) : `cargo install cargo-make`
 - [`cargo-release`](https://github.com/crate-ci/cargo-release) : `cargo install cargo-release`
+- [`git-cliff`](https://github.com/orhun/git-cliff) : `cargo install git-cliff --locked`
 - a crates.io token (`cargo login`, or `CARGO_REGISTRY_TOKEN`)
 - push access to the remote
 
@@ -1621,7 +1622,7 @@ cargo make release-resume          # push + publish the tag already on HEAD
 cargo make release-patch -- --yes  # skip the confirmation prompt
 ```
 
-The task runs the same checks as CI (format, clippy, workspace tests, the gateway surface and its round trip), then bumps the version, synchronizes `gateway_nodejs/package.json` and its lock file, creates the release commit and the tag, pushes the commit and the tag atomically, and publishes the crates in dependency order. It waits for each version to appear in the registry before publishing the crate that depends on it.
+The task runs the same checks as CI (format, clippy, workspace tests, the gateway surface and its round trip), then regenerates the root `CHANGELOG.md` from the Conventional Commit history for the released tag and commits it, bumps the version, synchronizes `gateway_nodejs/package.json` and its lock file, creates the release commit and the tag, pushes the commit and the tag atomically, and publishes the crates in dependency order. It waits for each version to appear in the registry before publishing the crate that depends on it.
 
 `release-resume` finishes a release that was bumped locally with `version-*`, or interrupted after the tag was created: it pushes the commit and the tag, then publishes the crates, without bumping again. If commits were added after the bump, `cargo make release-resume -- --retag` moves the tag onto `HEAD` first, so the pushed tag and the published source match.
 
@@ -1629,11 +1630,30 @@ The task runs the same checks as CI (format, clippy, workspace tests, the gatewa
 
 The `Publishing …` plan that `cargo release` prints is not an action: `--no-publish` skips the crates.io publication, and the members marked `publish = false` (`examples/common`, `ice-rpc-monitor`, `gateway_nodejs`, `ice-rpc-macros-tests`) are never published.
 
+### Changelog
+
+The root `CHANGELOG.md` is generated from the Conventional Commit history with
+[`git-cliff`](https://github.com/orhun/git-cliff): the configuration lives in
+`cliff.toml`, and `scripts/changelog.sh` writes the file. The release task calls
+it for the tag being released and commits the result before `cargo release`, so
+the tag carries its own section.
+
+```bash
+cargo make changelog          # regenerate CHANGELOG.md from the tag history
+cargo make changelog-preview  # print the unreleased entries only
+```
+
+`chore(release)` and `docs(changelog)` commits are skipped; `chore(deps)`
+updates are grouped under **Dependencies**.
+
 ### Manual equivalent
 
 `version-patch`, `version-minor` and `version-major` keep the bump-only behaviour: they bump, commit and tag locally, without publish or push. The remaining steps, if driven by hand, are:
 
 ```bash
+scripts/changelog.sh --tag vX.Y.Z   # regenerate the changelog for the next tag
+git add CHANGELOG.md && git commit -m "docs(changelog): vX.Y.Z"
+
 cargo release patch --workspace --no-publish --no-confirm --execute
 cargo release patch --workspace --no-publish --no-confirm   # dry run
 

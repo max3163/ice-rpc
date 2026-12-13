@@ -15,6 +15,8 @@
 #   cargo make rx-test                  # Test the reactive layer alone (no iceoryx2 involved)
 #   cargo make provider-release         # Same, compiled in release
 #   cargo make provider-context-nodejs  # Run the Node.js provider example
+#   cargo make changelog                # Regenerate CHANGELOG.md (git-cliff)
+#   cargo make changelog-preview        # Preview the unreleased entries
 #   cargo make release                  # Full release: checks, bump, tag, push, publish
 #   cargo make release-minor            # Same, at the minor level
 #   cargo make release-dry-run          # Preview the next patch release
@@ -703,6 +705,30 @@ workspace = false
 command = "cargo"
 args = ["bench", "-p", "ice-rpc"]
 cwd = "${CARGO_MAKE_WORKSPACE_WORKING_DIRECTORY}"
+
+# =============================================================================
+# CHANGELOG
+#
+# The root CHANGELOG.md is generated from the Conventional Commit history with
+# git-cliff. `changelog` regenerates the file from the tag history, so it is
+# idempotent. `changelog-preview` prints the unreleased section without touching
+# the file. A release runs the same script with the released tag, then commits
+# the result before creating the release commit.
+#
+# Requires git-cliff: cargo install git-cliff --locked.
+# =============================================================================
+
+[tasks.changelog]
+description = "Regenerate CHANGELOG.md from Conventional Commits (git-cliff)"
+workspace = false
+command = "${BASH}"
+args = ["scripts/changelog.sh"]
+
+[tasks.changelog-preview]
+description = "Preview the unreleased changelog entries"
+workspace = false
+command = "${BASH}"
+args = ["scripts/changelog.sh", "--dry-run"]
 
 # =============================================================================
 # RELEASE

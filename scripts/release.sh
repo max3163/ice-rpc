@@ -18,13 +18,16 @@
 #
 # `cargo release` handles the version bump, the release commit and the local tag
 # (with `push = false` from `[workspace.metadata.release]`). This script adds the
-# parts cargo-release is not configured to do: the atomic push, and the crates.io
+# parts cargo-release is not configured to do: the root CHANGELOG.md generated
+# with git-cliff for the released tag, the atomic push, and the crates.io
 # ordering with an index wait.
 #
 # Environment:
 #   CARGO_REGISTRY_TOKEN  crates.io token read by `cargo publish`
 #   RELEASE_CRATES        override the crates.io publication order
 #   GIT_REMOTE            remote to push to (default: origin)
+#
+# Requires git-cliff: cargo install git-cliff --locked.
 #
 # The release is deliberately not transactional: it refuses to start unless the
 # working tree is clean, and a failure after the push leaves the tag published.
@@ -133,6 +136,9 @@ if [[ "$dry_run" == true ]]; then
     if [[ "$retag" == true ]]; then
         echo "  move $tag onto HEAD"
     fi
+    if [[ "$resume" != true ]]; then
+        echo "  regenerate CHANGELOG.md for $tag and commit it"
+    fi
     echo "  git push --atomic ${GIT_REMOTE:-origin} main $tag"
     echo "  cargo publish --locked for: ${RELEASE_CRATES:-ice-rpc-rx ice-rpc-macros ice-rpc ice-rpc-nodejs}"
     exit 0
@@ -182,6 +188,10 @@ else
         echo "release: tag $tag already exists on $remote" >&2
         exit 1
     fi
+    if ! command -v git-cliff >/dev/null 2>&1; then
+        echo "release: 'git-cliff' not found on PATH (cargo install git-cliff --locked)" >&2
+        exit 1
+    fi
 fi
 
 if [[ "$assume_yes" != true ]]; then
@@ -195,14 +205,25 @@ if [[ "$assume_yes" != true ]]; then
     esac
 fi
 
-# --- bump, commit, tag -------------------------------------------------------
-# `cargo release` bumps `[workspace.package]` and the internal requirements,
+# --- changelog, bump, commit, tag -------------------------------------------
+# The root CHANGELOG.md is regenerated from the Conventional Commit history for
+# the tag being released and committed first, so the release commit and its tag
+# carry the matching section.
+#
+# `cargo release` then bumps `[workspace.package]` and the internal requirements,
 # regenerates `Cargo.lock`, synchronizes `gateway_nodejs/package.json` and its
 # lock file, commits and creates the local tag. `push = false` in the workspace
 # metadata keeps it from pushing; `--no-publish` keeps it from publishing,
 # because the order and the index wait are handled below.
 
 if [[ "$resume" != true ]]; then
+    echo "release: regenerating CHANGELOG.md for $tag"
+    scripts/changelog.sh --tag "$tag"
+    git add CHANGELOG.md
+    if ! git diff --cached --quiet; then
+        git commit -m "docs(changelog): $tag"
+    fi
+
     cargo release "$level" --workspace --no-publish --no-confirm --quiet --execute
 
     if ! git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then

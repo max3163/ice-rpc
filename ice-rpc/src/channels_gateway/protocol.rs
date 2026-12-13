@@ -38,6 +38,9 @@ pub(super) const E_FALLBACK_UNAVAILABLE: &str = "E_FALLBACK_UNAVAILABLE";
 struct CallRequestRef<'a> {
     #[serde(borrow)]
     method: &'a str,
+    /// Optional W3C `traceparent` of the push, interpreted by the gateway.
+    #[serde(default, borrow)]
+    traceparent: Option<&'a str>,
     #[serde(default)]
     args: Value,
 }
@@ -46,6 +49,16 @@ struct CallRequestRef<'a> {
 pub(super) struct CallRequest {
     pub(super) method: String,
     pub(super) args: Value,
+    /// Optional W3C `traceparent` of the push.
+    ///
+    /// The gateway interprets it before spawning the call, to parent the span of
+    /// the push. It is owned because the payload borrow does not outlive the
+    /// event moved into the spawned task.
+    ///
+    /// Without the `tracing` feature no span exists to adopt it, but the field is
+    /// still parsed: the payload contract must not depend on a build feature.
+    #[cfg_attr(not(feature = "tracing"), allow(dead_code))]
+    pub(super) traceparent: Option<String>,
 }
 
 impl CallRequest {
@@ -61,6 +74,7 @@ impl CallRequest {
         Ok(Self {
             method: request.method.to_owned(),
             args: request.args,
+            traceparent: request.traceparent.map(str::to_owned),
         })
     }
 }

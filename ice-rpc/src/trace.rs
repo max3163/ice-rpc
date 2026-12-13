@@ -5,7 +5,7 @@
 //! exporter) owns the spans, and this module lets it feed the transport in both
 //! directions without the transport depending on it.
 //!
-//! # The two directions
+//! # The directions
 //!
 //! - **Injection** — the [`InjectHook`](crate::trace::InjectHook) returns the
 //!   context of the caller's current span. `parent_span_id` is the id of the span
@@ -16,6 +16,13 @@
 //!   the span of that hop is created, with the incoming context by reference. The
 //!   collector learns the trace to continue and the span to parent on; it mints
 //!   the span id of the hop itself, as W3C requires.
+//! - **Edge interpretation** — a gateway that receives an HTTP request or a
+//!   Phoenix push reads the raw `traceparent` value and hands it to the installed
+//!   [`ParseHook`](crate::trace::ParseHook), the W3C parser by default. The result
+//!   is adopted exactly like a provider hop: the span of the request is created
+//!   after the one-shot extraction signal, so the collector parents it on the
+//!   caller's span. The parser decides only how the raw value is interpreted; the
+//!   adoption still goes through the extract hook.
 //!
 //! # Who owns the span id of a hop
 //!
@@ -35,6 +42,9 @@
 //! - The extraction hook is a one-shot signal. A collector must consume it when it
 //!   creates the span of the hop and clear it, because the next span created on the
 //!   same thread would otherwise adopt a parent that is not its own.
+//! - The edge parser is installed once, like the hooks. A `None` from it means
+//!   "no incoming trace for this sample" and is never retried with the default
+//!   parser, so a deployment can refuse a context deliberately.
 //! - The signal is only handed over when the span of the hop will exist: before
 //!   adopting, ice-rpc asks the collector whether the `DEBUG` span it is about to
 //!   create — same target, same level, with the field names every hop carries —
@@ -78,6 +88,16 @@ pub type InjectHook = fn() -> Option<TraceContext>;
 /// source of span identity.
 pub type ExtractHook = fn(trace: &TraceContext);
 
+/// Interprets a raw W3C `traceparent` value found at an edge.
+///
+/// The default implementation is
+/// [`TraceContext::parse_traceparent`](crate::TraceContext::parse_traceparent).
+/// Install a parser only when the edge carries another single-value W3C-shaped
+/// format; a `None` means "no incoming trace for this sample" and is never
+/// retried with the default parser, so a deployment can refuse a context
+/// deliberately.
+pub type ParseHook = fn(&str) -> Option<TraceContext>;
+
 /// The installed hooks, read through one [`Global`].
 ///
 /// Both are plain function pointers: no trait, no allocation and no dispatch
@@ -94,6 +114,13 @@ static HOOKS: Global<Hooks> = Global::new();
 /// Whether [`install`] already ran, so a second call can be diagnosed in tests
 /// and debug builds without changing the outcome.
 static INSTALLED: AtomicBool = AtomicBool::new(false);
+
+/// The edge parser of this process, initialized by the first [`install_parser`].
+static PARSER: Global<ParseHook> = Global::new();
+
+/// Whether [`install_parser`] already ran, with the same purpose as
+/// [`INSTALLED`].
+static PARSER_INSTALLED: AtomicBool = AtomicBool::new(false);
 
 /// Installs the propagation hooks, once per process.
 ///
@@ -114,6 +141,24 @@ pub fn install(inject: InjectHook, extract: ExtractHook) {
     );
 }
 
+/// Installs the parser used to interpret the raw `traceparent` value found at an
+/// edge, once per process.
+///
+/// The first call wins; a later one is ignored, and a debug build asserts that it
+/// does not happen. Without it, the W3C parser
+/// [`TraceContext::parse_traceparent`](crate::TraceContext::parse_traceparent)
+/// is used. A parser is a function pointer for the same reason as the hooks: no
+/// allocation and no dispatch table on the request path.
+pub fn install_parser(parser: ParseHook) {
+    let _ = PARSER.get_or_init(|| parser);
+
+    let already_installed = PARSER_INSTALLED.swap(true, Ordering::Relaxed);
+    debug_assert!(
+        !already_installed,
+        "ice_rpc::trace::install_parser must be called at most once per process; the first call wins"
+    );
+}
+
 /// Returns the installed hooks, if any.
 #[inline]
 pub(crate) fn hooks() -> Option<&'static Hooks> {
@@ -130,6 +175,42 @@ pub(crate) fn inject() -> Option<TraceContext> {
 #[inline]
 pub(crate) fn extract(trace: &TraceContext) {
     extract_with(hooks(), trace);
+}
+
+/// Interprets a raw `traceparent` value with the installed parser.
+///
+/// Falls back to [`TraceContext::parse_traceparent`](crate::TraceContext::parse_traceparent)
+/// when no parser is installed. The signature matches the one a gateway needs:
+/// a header value in, a context to adopt out.
+#[inline]
+pub(crate) fn parse(raw: &str) -> Option<TraceContext> {
+    parse_with(PARSER.get().copied(), raw)
+}
+
+/// The dispatch of [`parse`], with the parser passed in.
+///
+/// Taking the parser as a parameter is what makes the precedence testable without
+/// installing process-wide state.
+#[inline]
+pub(crate) fn parse_with(parser: Option<ParseHook>, raw: &str) -> Option<TraceContext> {
+    parser.unwrap_or(TraceContext::parse_traceparent)(raw)
+}
+
+/// Adopts the incoming trace of an edge request, if it carries one.
+///
+/// Called by a gateway once it knows the span of the request will exist: the
+/// adoption is one-shot, exactly as for a provider hop. A malformed or absent
+/// value leaves the collector untouched.
+///
+/// A build with the `tracing` feature but no gateway has no caller for it; the
+/// allowance keeps one parser seam here instead of duplicating the interpretation
+/// in every transport.
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn adopt_edge(raw: Option<&str>) {
+    if let Some(trace) = raw.and_then(parse) {
+        extract(&trace);
+    }
 }
 
 /// The dispatch of [`inject`], with the hooks passed in.
@@ -233,6 +314,50 @@ mod tests {
             seen,
             vec![trace],
             "a well-formed context is adopted as-is, with no span id added"
+        );
+    }
+
+    /// A parser that always reports the same context.
+    fn parser(_raw: &str) -> Option<TraceContext> {
+        Some(TraceContext {
+            trace_id: [9u8; 16],
+            parent_span_id: 0x1234,
+            flags: 0,
+        })
+    }
+
+    /// A parser that refuses every value.
+    fn refusing_parser(_raw: &str) -> Option<TraceContext> {
+        None
+    }
+
+    /// Without an installed parser, the W3C parser of `TraceContext` is used.
+    #[test]
+    fn the_default_parser_understands_the_w3c_grammar() {
+        let raw = "00-07070707070707070707070707070707-0000000000000abc-01";
+        let trace = parse_with(None, raw).expect("the default parser accepts a W3C value");
+        assert_eq!(trace.trace_id, [7u8; 16]);
+        assert_eq!(trace.parent_span_id, 0xabc);
+        assert_eq!(trace.flags, 1);
+
+        assert_eq!(
+            parse_with(None, "not a traceparent"),
+            None,
+            "the default parser refuses a malformed value"
+        );
+    }
+
+    /// An installed parser wins, and its refusal is final: the default parser is
+    /// never retried, so a deployment can reject a context on purpose.
+    #[test]
+    fn an_installed_parser_wins_and_a_refusal_is_final() {
+        let raw = "00-07070707070707070707070707070707-0000000000000abc-01";
+
+        assert_eq!(parse_with(Some(parser), raw), parser(raw));
+        assert_eq!(
+            parse_with(Some(refusing_parser), raw),
+            None,
+            "a refusal is not retried with the default parser"
         );
     }
 }

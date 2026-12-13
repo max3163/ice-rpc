@@ -34,6 +34,22 @@ fn call_request_defaults_args_to_null() {
 }
 
 #[test]
+fn call_request_carries_an_optional_traceparent() {
+    let payload = json!({
+        "method": "m",
+        "traceparent": "00-abababababababababababababababab-0123456789abcdef-01",
+    });
+    let request = CallRequest::parse(&payload).expect("valid request");
+    assert_eq!(
+        request.traceparent.as_deref(),
+        Some("00-abababababababababababababababab-0123456789abcdef-01")
+    );
+
+    let request = CallRequest::parse(&json!({ "method": "m" })).expect("valid request");
+    assert_eq!(request.traceparent, None);
+}
+
+#[test]
 fn call_request_ignores_fields_the_envelope_already_carries() {
     // The topic names the service and the Phoenix `ref` the call, so a
     // payload that repeats them must still parse, and only `args` is copied.

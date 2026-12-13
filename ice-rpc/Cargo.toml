@@ -83,6 +83,11 @@ monitoring = ["ice-rpc-macros/monitoring", "dep:linkme"]
 # but the hop opens no span — and never hands its incoming context to the collector,
 # since that adoption is consumed by the span of the hop.
 #
+# The gateways also open one DEBUG `gateway` span per HTTP request or Phoenix push,
+# and adopt an incoming W3C `traceparent` when the client sends one. The header is
+# interpreted by the W3C parser of `TraceContext`, or by the parser an application
+# installs with `ice_rpc::trace::install_parser`.
+#
 # Off by default: a deployment that collects no spans pays neither the dependency
 # nor the span.
 tracing = ["dep:tracing"]

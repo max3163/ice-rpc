@@ -159,6 +159,76 @@ impl TraceContext {
             self.flags
         )
     }
+
+    /// Parses a W3C `traceparent` value found at the edge of the process.
+    ///
+    /// The accepted form is the one [`TraceContext::traceparent`] renders:
+    /// `00-<trace-id 32 hex>-<span-id 16 hex>-<trace-flags 2 hex>`. The version
+    /// byte must be `00` — the only one this build emits — an all-zero trace id or
+    /// parent id is rejected (W3C forbids both), and so is any trailing field.
+    ///
+    /// A malformed value yields `None`, which a gateway treats as "no incoming
+    /// trace" and never as an error: the request is served normally, with a root
+    /// trace. What the parser decides is only how the raw value is interpreted;
+    /// the collector still adopts the result through the extraction hook.
+    ///
+    /// This is the default parser behind `ice_rpc::trace::install_parser`; an
+    /// application can supply its own when its edge uses another single-value
+    /// W3C-shaped format.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use ice_rpc::TraceContext;
+    ///
+    /// let trace =
+    ///     TraceContext::parse_traceparent("00-abababababababababababababababab-0123456789abcdef-01");
+    /// assert_eq!(
+    ///     trace,
+    ///     Some(TraceContext {
+    ///         trace_id: [0xab; 16],
+    ///         parent_span_id: 0x0123_4567_89ab_cdef,
+    ///         flags: 1,
+    ///     })
+    /// );
+    /// assert_eq!(TraceContext::parse_traceparent("not a traceparent"), None);
+    /// ```
+    #[must_use]
+    pub fn parse_traceparent(value: &str) -> Option<Self> {
+        let value = value.trim();
+        let mut fields = value.split('-');
+        let version = fields.next()?;
+        let trace_id = fields.next()?;
+        let parent_span_id = fields.next()?;
+        let flags = fields.next()?;
+        // A future version adds fields after the flags; this build only emits
+        // and accepts version `00`, so a trailing field is a mismatch.
+        if fields.next().is_some() || version != "00" {
+            return None;
+        }
+        if trace_id.len() != 32 || parent_span_id.len() != 16 || flags.len() != 2 {
+            return None;
+        }
+        if !parent_span_id.bytes().all(|byte| byte.is_ascii_hexdigit())
+            || !flags.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return None;
+        }
+        let trace_id = parse_hex_trace_id(trace_id)?;
+        if trace_id == [0u8; 16] {
+            return None;
+        }
+        let parent_span_id = u64::from_str_radix(parent_span_id, 16).ok()?;
+        if parent_span_id == 0 {
+            return None;
+        }
+        let flags = u8::from_str_radix(flags, 16).ok()?;
+        Some(Self {
+            trace_id,
+            parent_span_id,
+            flags,
+        })
+    }
 }
 
 /// Allocates a 128-bit trace id: `pid ++ counter`, both `u64` big-endian.
@@ -188,6 +258,21 @@ fn hex_trace_id(bytes: &[u8; 16]) -> String {
         let _ = write!(out, "{byte:02x}");
     }
     out
+}
+
+/// Parses the 32 hexadecimal digits of a W3C trace id.
+///
+/// The caller has already checked the length; a non-hexadecimal digit yields
+/// `None` rather than a mangled id.
+fn parse_hex_trace_id(digits: &str) -> Option<[u8; 16]> {
+    let bytes = digits.as_bytes();
+    let mut trace_id = [0u8; 16];
+    for (index, byte) in trace_id.iter_mut().enumerate() {
+        let start = index * 2;
+        let pair = std::str::from_utf8(&bytes[start..start + 2]).ok()?;
+        *byte = u8::from_str_radix(pair, 16).ok()?;
+    }
+    Some(trace_id)
 }
 
 /// Allocates a non-zero span id, unique per span and per process.
@@ -944,6 +1029,64 @@ mod tests {
             "00-abababababababababababababababab-0123456789abcdef-01"
         );
         assert_eq!(rendered.len(), 55, "version + ids + flags");
+    }
+
+    /// A `traceparent` round-trips through rendering and parsing.
+    #[test]
+    fn a_traceparent_is_parsed_back_into_the_context() {
+        let trace = TraceContext {
+            trace_id: [0xab; 16],
+            parent_span_id: 0x0123_4567_89ab_cdef,
+            flags: 1,
+        };
+        let rendered = trace.traceparent(trace.parent_span_id);
+        assert_eq!(TraceContext::parse_traceparent(&rendered), Some(trace));
+    }
+
+    /// Malformed values are refused, never trusted: this is what a gateway
+    /// applies to an incoming header before adopting it.
+    #[test]
+    fn a_malformed_traceparent_is_refused() {
+        assert_eq!(TraceContext::parse_traceparent(""), None);
+        assert_eq!(TraceContext::parse_traceparent("not a traceparent"), None);
+        // Only version `00` is emitted and accepted.
+        assert_eq!(
+            TraceContext::parse_traceparent(
+                "01-abababababababababababababababab-0123456789abcdef-01"
+            ),
+            None
+        );
+        // A zero trace id and a zero parent id are both invalid.
+        assert_eq!(
+            TraceContext::parse_traceparent(
+                "00-00000000000000000000000000000000-0123456789abcdef-01"
+            ),
+            None
+        );
+        assert_eq!(
+            TraceContext::parse_traceparent(
+                "00-abababababababababababababababab-0000000000000000-01"
+            ),
+            None
+        );
+        // Wrong lengths and a trailing field.
+        assert_eq!(
+            TraceContext::parse_traceparent("00-abab-0123456789abcdef-01"),
+            None
+        );
+        assert_eq!(
+            TraceContext::parse_traceparent(
+                "00-abababababababababababababababab-0123456789abcdef-01-extra"
+            ),
+            None
+        );
+        // A sign is not a hexadecimal digit.
+        assert_eq!(
+            TraceContext::parse_traceparent(
+                "00-abababababababababababababababab-0123456789abcde+-01"
+            ),
+            None
+        );
     }
 
     /// Same contract as the context slot, for the token: ambient for one scope,

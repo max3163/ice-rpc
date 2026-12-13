@@ -13,6 +13,8 @@ use trillium_channels::{ChannelClient, ChannelConn, ChannelEvent, ChannelHandler
 use crate::CancellationToken;
 use crate::gateway_registry::JsonInvokerRegistry;
 use crate::json::{JsonEventSink, JsonInvoker, JsonStreamEvent, first_json};
+#[cfg(feature = "tracing")]
+use tracing::Instrument as _;
 
 use super::protocol::{
     CallRequest, E_CANCELLED, E_DUPLICATE_REF, E_FALLBACK_UNAVAILABLE, E_INVALID_ARGS,
@@ -204,8 +206,10 @@ impl ChannelsHandler {
             return;
         };
 
+        #[cfg(feature = "tracing")]
+        let span = push_span(request.traceparent.as_deref(), &topic, &method);
         let args = request.args;
-        crate::rt::spawn(async move {
+        let future = async move {
             // The fallback method takes the raw envelope, not the service
             // arguments the dispatch could not keep.
             let primary_args = if primary_is_fallback {
@@ -268,7 +272,10 @@ impl ChannelsHandler {
                 },
             }
             state.finish(&topic, &reference);
-        });
+        };
+        #[cfg(feature = "tracing")]
+        let future = future.instrument(span);
+        crate::rt::spawn(future);
     }
 
     async fn handle_stream(
@@ -366,8 +373,10 @@ impl ChannelsHandler {
         conn.reply_ok(&event, &json!({ "ref": &reference })).await;
 
         let buffer = self.config.stream_buffer;
+        #[cfg(feature = "tracing")]
+        let span = push_span(request.traceparent.as_deref(), &topic, &method);
         let args = request.args;
-        crate::rt::spawn(async move {
+        let future = async move {
             // The fallback method takes the raw envelope, not the service
             // arguments the dispatch could not keep.
             let primary_args = if primary_is_fallback {
@@ -446,7 +455,10 @@ impl ChannelsHandler {
                 }
             }
             state.finish(&topic, &reference);
-        });
+        };
+        #[cfg(feature = "tracing")]
+        let future = future.instrument(span);
+        crate::rt::spawn(future);
     }
 
     async fn handle_cancel(
@@ -520,6 +532,32 @@ impl ChannelHandler for ChannelsHandler {
             state.shutdown();
         }
     }
+}
+
+/// Creates the span of one push, adopting an incoming `traceparent`.
+///
+/// The span is created only when the collector's filter accepts it: the adoption
+/// is one-shot, and handing it over for a span that will not exist would decorate
+/// the next span of the thread (the same rule as the HTTP gateway).
+#[cfg(feature = "tracing")]
+fn push_span(raw_traceparent: Option<&str>, topic: &str, method: &str) -> tracing::Span {
+    if !tracing::span_enabled!(
+        target: module_path!(),
+        tracing::Level::DEBUG,
+        kind,
+        topic,
+        method,
+    ) {
+        return tracing::Span::none();
+    }
+    crate::trace::adopt_edge(raw_traceparent);
+    tracing::debug_span!(
+        target: module_path!(),
+        "gateway",
+        kind = "channels",
+        topic = topic,
+        method = method,
+    )
 }
 
 /// Sends a `phx_reply` error without changing the topic subscription.

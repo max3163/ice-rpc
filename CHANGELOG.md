@@ -12,6 +12,7 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 - **service:** Allow overriding a method's exposed name with #[name]
 - **interceptors:** Minimal server/client hook (before/after)
 - **registry:** Improve channel registration handling with atomic state management
+- **tracing:** Parse an incoming `traceparent` at the gateway edge and install a custom parser
 
 ### Changed
 
@@ -524,4 +525,3 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 - Add renovate conf
 
 ## [0.1.0] - 2026-08-27
-

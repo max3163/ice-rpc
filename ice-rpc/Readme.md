@@ -982,6 +982,17 @@ adoption signal handed to the collector, since a context no span consumes would
 decorate the next one. A provider that delegates in-process to that service, and
 the JSON host serving it, follow the same flag.
 
+### Gateway edges
+
+With the same feature on, the HTTP gateway opens one `gateway` span per request
+and the Phoenix Channels gateway one per `call` / `stream` push. Each is parented
+on the incoming W3C `traceparent` when the client sends one — the HTTP header, or
+a `traceparent` field of the push payload — so a browser's trace continues
+through the call. A malformed or absent value is ignored. The value is
+interpreted by `TraceContext::parse_traceparent` by default; an application whose
+edge uses another single-value format installs its own parser with
+`ice_rpc::trace::install_parser`.
+
 ### Per-service monitoring
 
 With the `monitoring` feature on, every `#[service]` submits a decoder into the

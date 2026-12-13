@@ -74,6 +74,12 @@ pushes one of three events:
 | `stream`     | `{ method, args }` | one `phx_reply` ack, then pushes |
 | `cancel`     | `{ ref }`          | one `phx_reply` ack              |
 
+A `call` or `stream` payload accepts an optional `traceparent` field next to
+`method` and `args`: with the `tracing` feature on, the gateway adopts it into
+the collector and parents the span of the push on the caller's span. The field is
+ignored when the feature is off, and a malformed value is ignored rather than
+rejected.
+
 The join reply carries `{"protocol":1,"service":"Database"}`. An unknown service
 is refused at join time with `E_UNKNOWN_SERVICE`, so a client cannot keep a
 channel open for a service the gateway does not expose. The `phoenix` heartbeat

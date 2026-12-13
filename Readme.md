@@ -108,15 +108,15 @@ sequenceDiagram
 ```
 ice-rpc-rx/                     ← Reactive layer (foundation crate, no iceoryx2)
 ├── src/
-│   ├── lib.rs                  ← Public exports, MULTICAST_CHANNEL_CAPACITY
-│   ├── event.rs                ← Event, ObservableError, Sender (producer side)
+│   ├── lib.rs                  ← Public exports, crate-level vocabulary
+│   ├── event.rs                ← Event, ObservableError, Sender / Subscriber
 │   ├── stream.rs               ← Observable (recv/next/collect), channel()
 │   ├── error.rs                ← RpcError (technical error of the stack)
-│   ├── creation.rs             ← from(), of(), throw_error()
+│   ├── creation.rs             ← from(), of(), throw_error(), defer(), from_future()
 │   ├── subject.rs              ← Subject (multicast, with replay)
 │   ├── subscribe.rs            ← Subscription, push-based consumption
 │   ├── transform/              ← Operators: map, filter, scan, delay, timeout, …
-│   ├── rt/                     ← Execution facade (spawn/sleep/block_on, tokio switch)
+│   ├── rt/                     ← Execution facade (spawn/sleep/block_on) + CancellationToken
 │   └── tests.rs                ← Tests of the stream vocabulary and the terminals
 │
 ice-rpc/                        ← Main crate (library + runtime)
@@ -133,9 +133,17 @@ ice-rpc/                        ← Main crate (library + runtime)
 │   │   ├── pump.rs             ← receive loop shared by both dispatch threads
 │   │   ├── publish.rs          ← retrying publication (publish_until_delivered)
 │   │   ├── bridge.rs           ← Observable → wire samples, ServiceDispatcher
-│   │   ├── client.rs           ← request publication + response routing
-│   │   ├── server.rs           ← channel creation, dispatch, response publication
-│   │   └── monitor.rs          ← read-only observation surface (Emitter, monitor ports)
+│   │   ├── native_host.rs      ← the native handler shared by every service
+│   │   ├── json_host.rs        ← the JSON host handler shared by every service
+│   │   ├── monitor.rs          ← read-only observation surface (Emitter, monitor ports)
+│   │   ├── client/             ← consumer side: request publication + response routing
+│   │   │   ├── call.rs         ← blocking / async / one-way call entry points
+│   │   │   ├── ports.rs        ← per-channel ports and their process-wide cache
+│   │   │   └── dispatch.rs     ← response routing + remote Cancel of abandoned calls
+│   │   └── server/             ← provider side: channel creation and dispatch
+│   │       ├── dispatch.rs     ← routes one request to its service dispatcher
+│   │       ├── response.rs     ← response publication + in-flight calls a Cancel fires
+│   │       └── registry.rs     ← deferred channel start during service initialization
 │   ├── types/                  ← Protocol types + the stream vocabulary re-exported
 │   │   │                          from ice-rpc-rx (Event, Observable, Sender, …):
 │   │   ├── mod.rs              ← sub-module facade + the ice-rpc-rx re-exports
@@ -152,9 +160,17 @@ ice-rpc/                        ← Main crate (library + runtime)
 │   │                              via GET/POST on /{service}/{method}
 │   ├── http.rs                 ← public composition surface of the gateway: its
 │   │                              handler, its configuration, the trillium re-export
+│   ├── channels_gateway/       ← Phoenix Channels gateway (trillium-channels):
+│   │   │                          call/stream/cancel over one WebSocket
+│   │   ├── mod.rs              ← ChannelHandler + ChannelsGatewayConfig
+│   │   ├── handler.rs          ← routing of one joined service topic
+│   │   ├── protocol.rs         ← wire vocabulary and the stable E_* codes
+│   │   └── state.rs            ← per-connection topics and in-flight calls
+│   ├── gateway_registry.rs     ← lazy name → JSON view, shared by both gateways
 │   ├── locator.rs              ← ServiceLocator (register/get + Kahn topological
 │   │                              initialization order)
-│   ├── service_traits.rs       ← ServiceLifecycle / ServiceNamed / ServiceInit
+│   ├── service_traits.rs       ← ServiceLifecycle / ServiceConsumer / ServiceNamed /
+│   │                              ServiceInit
 │   ├── global.rs               ← Process-wide state: one declaration + locking policy
 │   ├── hash.rs                 ← fast deterministic hashers for the hot-path maps
 │   ├── labels.rs               ← stable labels of the enums crossing a process bound
@@ -162,15 +178,19 @@ ice-rpc/                        ← Main crate (library + runtime)
 │   ├── sync.rs                 ← Poisoning-tolerant lock helper
 │   ├── config.rs               ← iceoryx2 effective configuration (inherits the
 │   │                              global one resolved by iceoryx2)
+│   ├── interceptor.rs          ← optional before/after call hook (server + client)
+│   ├── trace.rs                ← propagation seam between a collector and the wire
 │   ├── codegen.rs              ← Internal facade for the generated code (doc-hidden)
 │   └── json.rs                 ← the JSON contract: caller side + host side
 │
 ice-rpc-macros/                 ← Procedural macros crate
 ├── src/
-│   ├── lib.rs                  ← Entry point : the #[service] attribute macro
+│   ├── lib.rs                  ← Entry point : the #[service], #[ice_rpc::main] and
+│   │                              #[ice_rpc::payload] attribute macros
 │   ├── entry.rs                ← Expansion of the #[ice_rpc::main] attribute
 │   ├── features.rs             ← Features::from_cfg : which optional blocks to emit
 │   ├── model.rs                ← The single reading of a #[service] trait
+│   ├── hash.rs                 ← FNV-1a method ids, kept in sync with ice-rpc
 │   ├── golden_tests.rs         ← Golden comparison of the whole expansion
 │   └── codegen/
 │       ├── mod.rs              ← sub-modules specialized by role
@@ -181,6 +201,24 @@ ice-rpc-macros/                 ← Procedural macros crate
 │       │                          (+ spawn_native_service for the provider)
 │       ├── decoder.rs          ← monitoring: Display for the request + {Trait}Decoder
 │       └── json.rs             ← The JSON view: rkyv↔Value converters and JsonInvoker
+│
+ice-rpc-monitor/                ← Out-of-band observer (library + CLI), read-only on the bus
+├── src/
+│   ├── lib.rs                  ← Monitor, module list, re-exported decoders
+│   ├── main.rs                 ← Command-line entry point
+│   ├── config.rs               ← command-line configuration
+│   ├── collector.rs            ← channel discovery, read-only draining, aggregation
+│   ├── correlate.rs            ← request/response correlation by correlation_id
+│   ├── liveness.rs             ← node liveness through native node monitoring
+│   ├── loss.rs                 ← sample-loss detection from the header sequence
+│   ├── health.rs               ← nodes / services / channels / resources inventory
+│   ├── traces.rs               ← NDJSON trace stream
+│   ├── metrics.rs              ← metrics registry (console + Prometheus renderings)
+│   ├── metrics/                ← console.rs, prometheus.rs and their shared render.rs
+│   ├── console.rs              ← `top`-like live rendering on a terminal
+│   ├── prometheus.rs           ← minimal /metrics HTTP endpoint
+│   ├── cleanup.rs              ← opt-in reaping of dead-node and orphan state
+│   └── shutdown.rs             ← one termination flag set by the signal callback
 │
 examples/common/                ← Example service definitions (not shipped)
 │   └── src/
@@ -209,19 +247,20 @@ gateway_nodejs/                 ← Reference addon : it names the services it s
 │   └── lib.rs                  ← The whole addon : one `gateway! { … }` invocation
 ├── types/
 │   └── gateway.d.ts            ← Typed TypeScript binding (template)
-├── examples/                   ← Provider, consumer and multi-value examples
+├── examples/                   ← Provider examples: context propagation and notifications
 └── test/                       ← Surface checks, two-process round-trips, benchmarks
 ```
 
 ### 2.1. Code generation modules (codegen/)
 
-| Module         | Responsibility                                                                                                                                                                                                                                                                                                                                                         |
-| -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `helpers.rs`   | `g_variant_name` (snake→Pascal), `extract_rpc_result_types`                                                                                                                                                                                                                                                                                                            |
-| `server.rs`    | Generates `{Trait}Proxy::native_dispatcher` : one `ServiceDispatcher` registration per RPC method; each handler is built by the shared generic runtime (`transport::native_host`), decodes the rkyv request and streams `observable_to_responses(observable)`                                                                                                          |
-| `proxy.rs`     | Generates `{Trait}Proxy` (RwLock<Mode>), `provide`/`provide_with_init`/`consume`/`provide_json` constructors, Provider/Consumer/ProviderJson delegation                                                                                                                                                                                                                |
-| `lifecycle.rs` | Generates `impl ServiceLifecycle` (starts the provider's transport service), `impl ServiceNamed`, `impl ServiceInit` and the ProviderJson bridge                                                                                                                                                                                                                       |
-| `json.rs`      | Generates the JSON view of a service: the per-method rkyv ↔ `serde_json::Value` converters the host side needs, plus `impl JsonInvoker` — one match table for every method over `invoke_json_stream`. A unary transport calls `first_json`, which reads the first event and cancels the rest. Both the HTTP gateway and the Node.js bridge dispatch to that same view. |
+| Module         | Responsibility                                                                                                                                                                                                                                                                                                                                                           |
+| -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `helpers.rs`   | `g_variant_name` (snake→Pascal), `extract_rpc_result_types`                                                                                                                                                                                                                                                                                                              |
+| `server.rs`    | Generates `{Trait}Proxy::native_dispatcher` : one `ServiceDispatcher` registration per RPC method; each handler is built by the shared generic runtime (`transport::native_host`), decodes the rkyv request and streams `observable_to_responses(observable)`                                                                                                            |
+| `proxy.rs`     | Generates `{Trait}Proxy` (RwLock<Mode>), `provide`/`provide_with_init`/`consume`/`provide_json` constructors, Provider/Consumer/ProviderJson delegation                                                                                                                                                                                                                  |
+| `lifecycle.rs` | Generates `impl ServiceLifecycle` (starts the provider's transport service), `impl ServiceNamed`, `impl ServiceInit` and the ProviderJson bridge                                                                                                                                                                                                                         |
+| `decoder.rs`   | Generates `impl Display for {Trait}Request` (each argument rendered with its own `Display`, or its `Debug` when it has none) and a `{Trait}Decoder` implementing `ice_rpc::monitor::ServiceDecoder`, registered at link time into `DECODERS`; a `no_monitoring` service keeps its decoder but submits its channel to `HIDDEN_CHANNELS`, so automatic discovery skips it. |
+| `json.rs`      | Generates the JSON view of a service: the per-method rkyv ↔ `serde_json::Value` converters the host side needs, plus `impl JsonInvoker` — one match table for every method over `invoke_json_stream`. A unary transport calls `first_json`, which reads the first event and cancels the rest. Both the HTTP gateway and the Node.js bridge dispatch to that same view.   |
 
 ---
 
@@ -393,21 +432,21 @@ Every sample carries an `RpcHeader` ([`ice_rpc::types::header`](ice-rpc/src/type
 in iceoryx2's `user_header`: a plain `#[repr(C)] ZeroCopySend` struct copied in
 place by the bus, so it costs no serialization and no allocation.
 
-| Field                 | Type       | Contents                                                                                                             |
+| Field                 | Type       | Contents                                                                                                                       |
 | --------------------- | ---------- | -------------------------------------------------------------------------------------------------------------------- |
-| `correlation_id`      | `[u8; 8]`  | 32-bit process id ++ 32-bit counter; identifies one in-flight call                                                   |
-| `timestamp_ns`        | `u64`      | emission time (ns since the Unix epoch), stamped by the emitter                                                      |
-| `seq`                 | `u64`      | per-publisher, per-channel monotonic sample counter, read by the observer to count the samples **it** missed         |
-| `trace_id`            | `[u8; 16]` | W3C trace id, shared by every hop of a call tree; zero when no trace is propagated                                   |
-| `parent_span_id`      | `u64`      | W3C `parent-id`: the span of the caller, onto which the receiver parents its own span (never zero for a traced call) |
-| `span_id`             | `u64`      | W3C `span-id` of the hop that emitted the sample; unique per span and never zero                                     |
-| `service_id`          | `u32`      | FNV-1a of the service name; selects the dispatcher inside a shared channel                                           |
+| `correlation_id`      | `[u8; 8]`  | 32-bit process id ++ 32-bit counter; identifies one in-flight call                                                             |
+| `timestamp_ns`        | `u64`      | emission time (ns since the Unix epoch), stamped by the emitter                                                                |
+| `seq`                 | `u64`      | per-publisher, per-channel monotonic sample counter, read by the observer to count the samples **it** missed                   |
+| `trace_id`            | `[u8; 16]` | W3C trace id, shared by every hop of a call tree; zero when no trace is propagated                                             |
+| `parent_span_id`      | `u64`      | W3C `parent-id`: the span of the caller, onto which the receiver parents its own span (never zero for a traced call)           |
+| `span_id`             | `u64`      | W3C `span-id` of the hop that emitted the sample; unique per span and never zero                                               |
+| `service_id`          | `u32`      | FNV-1a of the service name; selects the dispatcher inside a shared channel                                                     |
 | `method_id`           | `u32`      | FNV-1a of the exposed method name (the Rust name unless `#[name]` overrides it); selects the handler before any payload decode |
-| `traceparent_version` | `u8`       | W3C `traceparent` version byte (always `0`)                                                                          |
-| `event_kind`          | `u8`       | `Request` / `Next` / `Complete` / `Error` / `RpcError`                                                               |
-| `protocol_version`    | `u16`      | framing version, validated by the provider                                                                           |
-| `service_version`     | `u16`      | service API version, validated by the provider and echoed on the responses                                           |
-| `flags`               | `u8`       | W3C trace flags (bit 0: sampled)                                                                                     |
+| `traceparent_version` | `u8`       | W3C `traceparent` version byte (always `0`)                                                                                    |
+| `event_kind`          | `u8`       | `Request` / `Next` / `Complete` / `Error` / `RpcError`                                                                         |
+| `protocol_version`    | `u16`      | framing version, validated by the provider                                                                                     |
+| `service_version`     | `u16`      | service API version, validated by the provider and echoed on the responses                                                     |
+| `flags`               | `u8`       | W3C trace flags (bit 0: sampled)                                                                                               |
 
 The header is **72 bytes**: it shrank from 120 when `method_name` — a 32-byte
 `StaticString`, 48 bytes once laid out — became a 4-byte `method_id`, and from 80
@@ -578,15 +617,15 @@ sequenceDiagram
     CB->>App: Event::Next(value) reached the caller
 ```
 
-| Step                   | Byte copy                         | What happens                                                                                                                                                                                                                                                                                                                                                                                                    |
+| Step                   | Byte copy                         | What happens                                                                                                                                                                                                                                                                                                                                                                                                         |
 | ---------------------- | --------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Build the value        | none                              | the caller builds its owned args, or the service builds its return value. Not a transport cost                                                                                                                                                                                                                                                                                                                  |
+| Build the value        | none                              | the caller builds its owned args, or the service builds its return value. Not a transport cost                                                                                                                                                                                                                                                                                                                       |
 | Encode                 | **no copy**, but serialization    | `rkyv` walks the value into a reusable `AlignedVec` with `to_bytes_in`. A request uses the **thread-local** [`REQUEST_SCRATCH`](ice-rpc/src/transport/client/call.rs:291) — one allocation per thread, reused by every later call; a response uses the scratch [`observable_to_responses`](ice-rpc/src/transport/bridge.rs:160) owns — **one allocation per response stream**, reused for every event of that stream |
-| Publish                | **one copy of the whole payload** | [`try_publish`](ice-rpc/src/transport/publish.rs:96) loans a sample and `write_from_slice`s the archive into it: this is where the bytes enter shared memory. The `RpcHeader` rides in the sample's `user_header`, not in the payload                                                                                                                                                                           |
-| Deliver on the bus     | none                              | iceoryx2 makes the sample visible to its subscribers; the consumer receives a pointer to it                                                                                                                                                                                                                                                                                                                     |
-| Decode                 | **none of the raw bytes**         | [`decode_aligned`](ice-rpc/src/transport/mod.rs:203) sees a 16-byte-aligned payload and calls `rkyv::from_bytes` **on the sample**. The provider decodes a request straight from the received slice — the `to_vec()` it used to do is gone, which is what keeps a request from paying a second payload-sized copy                                                                                               |
-| Materialise            | **no copy**, but deserialization  | `from_bytes` validates in place and deserializes into an owned `T`: what is left is **one allocation per variable field**, and that is a `malloc`, not a copy of the payload                                                                                                                                                                                                                                    |
-| Decode, unaligned only | one copy                          | the fallback: a payload built by hand, or a buffer read outside the transport, is first copied into a 16-byte-aligned `AlignedVec`. The transport never takes that path itself                                                                                                                                                                                                                                  |
+| Publish                | **one copy of the whole payload** | [`try_publish`](ice-rpc/src/transport/publish.rs:96) loans a sample and `write_from_slice`s the archive into it: this is where the bytes enter shared memory. The `RpcHeader` rides in the sample's `user_header`, not in the payload                                                                                                                                                                                |
+| Deliver on the bus     | none                              | iceoryx2 makes the sample visible to its subscribers; the consumer receives a pointer to it                                                                                                                                                                                                                                                                                                                          |
+| Decode                 | **none of the raw bytes**         | [`decode_aligned`](ice-rpc/src/transport/mod.rs:203) sees a 16-byte-aligned payload and calls `rkyv::from_bytes` **on the sample**. The provider decodes a request straight from the received slice — the `to_vec()` it used to do is gone, which is what keeps a request from paying a second payload-sized copy                                                                                                    |
+| Materialise            | **no copy**, but deserialization  | `from_bytes` validates in place and deserializes into an owned `T`: what is left is **one allocation per variable field**, and that is a `malloc`, not a copy of the payload                                                                                                                                                                                                                                         |
+| Decode, unaligned only | one copy                          | the fallback: a payload built by hand, or a buffer read outside the transport, is first copied into a 16-byte-aligned `AlignedVec`. The transport never takes that path itself                                                                                                                                                                                                                                       |
 
 The sample is requested with `payload_alignment(Alignment::new(16))`, the
 alignment `rkyv::to_bytes` produces, so a delivered payload is aligned by

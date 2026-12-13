@@ -168,3 +168,48 @@ pub(crate) fn server() -> Option<&'static Arc<dyn Interceptor>> {
 pub(crate) fn client() -> Option<&'static Arc<dyn Interceptor>> {
     CLIENT.get()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{RpcHeader, method_id_of};
+
+    #[test]
+    fn a_server_call_info_carries_the_names_ids_and_timestamp() {
+        let header = RpcHeader::request(method_id_of("serve"), 7, 1);
+        let info = CallInfo::server("TestService", "serve", &header);
+
+        assert_eq!(info.side, Side::Server);
+        assert_eq!(info.service, "TestService");
+        assert_eq!(info.service_id, 7);
+        assert_eq!(info.method, "serve");
+        assert_eq!(info.method_id, method_id_of("serve"));
+        assert_eq!(info.correlation_id, header.correlation_id);
+        assert_eq!(info.received_at_ns, header.timestamp_ns);
+    }
+
+    #[test]
+    fn a_client_call_info_has_no_names_and_no_timestamp() {
+        let header = RpcHeader::request(method_id_of("serve"), 7, 1);
+        let info = CallInfo::client(&header);
+
+        assert_eq!(info.side, Side::Client);
+        assert_eq!(info.service, "");
+        assert_eq!(info.service_id, 7);
+        assert_eq!(info.method, "");
+        assert_eq!(info.method_id, method_id_of("serve"));
+        assert_eq!(info.correlation_id, header.correlation_id);
+        assert_eq!(info.received_at_ns, 0);
+    }
+
+    #[test]
+    fn the_default_hooks_accept_and_do_nothing() {
+        struct Noop;
+        impl Interceptor for Noop {}
+
+        let header = RpcHeader::default();
+        let info = CallInfo::client(&header);
+        assert!(Noop.before(&info).is_ok());
+        Noop.after(&info, &CallOutcome { ok: false });
+    }
+}

@@ -337,3 +337,6 @@ impl ResponseEmitter for CountingEmitter<'_> {
         self.inner.emit(kind, payload)
     }
 }
+
+#[cfg(test)]
+mod tests;

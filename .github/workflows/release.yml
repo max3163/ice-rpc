@@ -1,0 +1,107 @@
+name: Release
+
+# Creates the GitHub Release for a published tag from CHANGELOG.md.
+#
+# `scripts/release.sh` pushes the release commit and the tag atomically, with
+# the matching `## [x.y.z] - date` section already rendered in CHANGELOG.md.
+# Pushing a tag does not create a Release on GitHub, so this workflow closes the
+# gap: it triggers on `v*.*.*`, extracts that version's section from
+# CHANGELOG.md and uses it as the Release body.
+#
+# The extraction is done with awk rather than a third-party action: the format
+# is fixed by `cliff.toml`, `gh` is preinstalled on the runner, and the job has
+# no dependency to keep up to date. If the section is missing or empty the job
+# fails instead of publishing an empty Release.
+#
+# Re-running the workflow on an existing tag (for example after a `--retag`)
+# updates the notes of the existing Release rather than failing.
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Create the GitHub Release
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # The tag is checked out directly; the commit carries the released
+          # CHANGELOG.md section that becomes the Release body.
+          fetch-depth: 0
+
+      - name: Extract the release notes from CHANGELOG.md
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          version="${tag#v}"
+          heading="## [$version]"
+
+          # Print the lines between the `## [x.y.z]` heading and the next `## `
+          # heading, with the surrounding blank lines trimmed. Exit with a
+          # dedicated code when the heading is absent so the error is explicit.
+          awk -v heading="$heading" '
+            index($0, heading) == 1 { found = 1; next }
+            found && /^## / { exit }
+            found { lines[++n] = $0; if ($0 ~ /[^[:space:]]/) { if (!first) first = n; last = n } }
+            END {
+              if (!found) exit 2
+              if (!first) exit 0
+              for (i = first; i <= last; i++) print lines[i]
+            }
+          ' CHANGELOG.md > release-notes.md || {
+            status=$?
+            if [ "$status" -eq 2 ]; then
+              echo "::error::CHANGELOG.md has no '$heading' section for tag '$tag'" >&2
+            fi
+            exit "$status"
+          }
+
+          if [ ! -s release-notes.md ]; then
+            echo "::error::the '$heading' section in CHANGELOG.md is empty" >&2
+            exit 1
+          fi
+
+          echo "::group::Release notes for $tag"
+          cat release-notes.md
+          echo "::endgroup::"
+
+      - name: Create or update the Release
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          version="${tag#v}"
+
+          # `cargo release` tags are `vX.Y.Z`; a suffix (e.g. `v1.0.0-rc.1`)
+          # marks a pre-release.
+          prerelease=()
+          if [[ "$version" == *-* ]]; then
+            prerelease=(--prerelease)
+          fi
+
+          # The `${array[@]+"${array[@]}"}` form keeps `set -u` happy when there
+          # is no flag to pass.
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "release: $tag already exists, updating its notes"
+            gh release edit "$tag" --title "$tag" --notes-file release-notes.md \
+              ${prerelease[@]+"${prerelease[@]}"}
+          else
+            gh release create "$tag" \
+              --title "$tag" \
+              --notes-file release-notes.md \
+              --verify-tag \
+              ${prerelease[@]+"${prerelease[@]}"}
+          fi

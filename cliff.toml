@@ -13,6 +13,8 @@
 # `.github/workflows/changelog.yml` regenerates and commits it on every push to
 # `main`, while `scripts/release.sh` still renders the released version from the
 # tag history — the release section therefore never depends on a local refresh.
+# `.github/workflows/release.yml` publishes that section as the GitHub Release
+# body when the release tag is pushed.
 #
 # Requires git-cliff: cargo install git-cliff --locked
 

@@ -11,6 +11,9 @@
 # order. The reference addon is deliberately not published: an addon belongs to
 # whoever owns the services it serves.
 #
+# Pushing the tag also triggers `.github/workflows/release.yml`, which creates
+# the GitHub Release from the CHANGELOG.md section rendered above.
+#
 # `--resume` performs the push and the publication for a tag that already exists
 # on `HEAD`, without bumping anything. Use it after `version-*` or an interrupted
 # release. If later commits were added after the bump, `--retag` moves the tag

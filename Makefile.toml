@@ -27,7 +27,9 @@
 
 [env]
 GATEWAY_DIR = "gateway_nodejs"
-NODE = "node.exe"
+# `node` resolves on every platform: Rust appends `.exe` on Windows, so the
+# previous `node.exe` (which broke Linux/macOS) is unnecessary.
+NODE = "node"
 # Bash executable. "bash" resolves through the PATH (Linux, macOS, Git Bash).
 # On Windows cmd.exe, override with:
 #   cargo make bench-load --env BASH="C:/Program Files/Git/bin/bash.exe"
@@ -72,12 +74,20 @@ command = "npm"
 args = ["run", "build"]
 cwd = "${GATEWAY_DIR}"
 
+# npm is a batch wrapper (npm.cmd) on Windows and cargo-make spawns commands
+# without a shell, so the bare name is not resolvable there.
+[tasks.build-gateway.windows]
+command = "npm.cmd"
+
 [tasks.build-gateway-debug]
 description = "Compile the NAPI-RS addon in debug mode"
 workspace = false
 command = "npm"
 args = ["run", "build:debug"]
 cwd = "${GATEWAY_DIR}"
+
+[tasks.build-gateway-debug.windows]
+command = "npm.cmd"
 
 # =============================================================================
 # CHECK
@@ -668,6 +678,9 @@ command = "npm"
 args = ["test"]
 cwd = "${GATEWAY_DIR}"
 
+[tasks.gateway-test.windows]
+command = "npm.cmd"
+
 [tasks.gateway-e2e]
 description = "Two-process round trip through the IPC bus (builds the addon first)"
 workspace = false
@@ -676,12 +689,18 @@ command = "npm"
 args = ["run", "test:e2e"]
 cwd = "${GATEWAY_DIR}"
 
+[tasks.gateway-e2e.windows]
+command = "npm.cmd"
+
 [tasks.gateway-bench]
 description = "Latency and throughput of a served call (builds the addon first)"
 dependencies = ["build-gateway-debug"]
 command = "npm"
 args = ["run", "bench"]
 cwd = "${GATEWAY_DIR}"
+
+[tasks.gateway-bench.windows]
+command = "npm.cmd"
 
 [tasks.test-all]
 description = "Run all tests"

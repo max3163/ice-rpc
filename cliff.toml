@@ -8,6 +8,12 @@
 #   cargo make changelog-preview  # print the unreleased section
 #   scripts/release.sh            # rewrites CHANGELOG.md for the released tag
 #
+# The [Unreleased] section is committed, so a PR merged on GitHub (Renovate in
+# particular) would leave it stale until the next local run. The workflow
+# `.github/workflows/changelog.yml` regenerates and commits it on every push to
+# `main`, while `scripts/release.sh` still renders the released version from the
+# tag history — the release section therefore never depends on a local refresh.
+#
 # Requires git-cliff: cargo install git-cliff --locked
 
 [changelog]
@@ -53,7 +59,10 @@ commit_parsers = [
   { message = "^ci", group = "Internal" },
   { message = "^chore\\(release\\)", skip = true },
   { message = "^release", skip = true },
-  { message = "^chore\\(deps\\)", group = "Dependencies" },
+  # Renovate writes `chore(deps): update ...` for production dependencies and
+  # `chore(deps-dev): update ...` for dev dependencies; both belong to the
+  # Dependencies group.
+  { message = "^chore\\(deps(-dev)?\\)", group = "Dependencies" },
   { message = "^chore", group = "Internal" },
   { message = "^revert", group = "Reverted" },
 ]

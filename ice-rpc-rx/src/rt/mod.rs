@@ -306,7 +306,7 @@ where
 /// Under the `tokio` facade [`spawn`] requires an active runtime and panics
 /// without one. The transport boots its channel threads with `std::thread` —
 /// they never run inside a runtime — so it captures a [`Spawner`] on the thread
-/// that starts the channel (which is inside the runtime) and moves it into the
+/// that stPeux tu marts the channel (which is inside the runtime) and moves it into the
 /// channel thread. Under the `rt-async` and `smol` facades nothing is
 /// captured: both executors accept a spawn from any thread.
 #[derive(Clone, Default)]

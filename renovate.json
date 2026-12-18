@@ -3,6 +3,9 @@
   "extends": ["config:recommended"],
   "timezone": "Europe/Paris",
   "labels": ["dependencies"],
+  "semanticCommits": "enabled",
+  "semanticCommitType": "chore",
+  "semanticCommitScope": "deps",
   "packageRules": [
     {
       "matchManagers": ["cargo"],

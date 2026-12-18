@@ -715,6 +715,10 @@ cwd = "${CARGO_MAKE_WORKSPACE_WORKING_DIRECTORY}"
 # the file. A release runs the same script with the released tag, then commits
 # the result before creating the release commit.
 #
+# The [Unreleased] section is kept fresh by `.github/workflows/changelog.yml`:
+# PRs merged on GitHub (Renovate dependency bumps) never run this script
+# locally, so the workflow regenerates the file on every push to `main`.
+#
 # Requires git-cliff: cargo install git-cliff --locked.
 # =============================================================================
 

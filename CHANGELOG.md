@@ -12,7 +12,8 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 - **service:** Allow overriding a method's exposed name with #[name]
 - **interceptors:** Minimal server/client hook (before/after)
 - **registry:** Improve channel registration handling with atomic state management
-- **tracing:** Parse an incoming `traceparent` at the gateway edge and install a custom parser
+- **changelog:** Add changelog generation tasks and scripts
+- **tracing:** Implement W3C traceparent support for gateway requests and pushes
 
 ### Changed
 
@@ -29,16 +30,23 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 - **deps:** Update rust (cargo) dependencies
 - **deps:** Update actions/upload-artifact action to v7
 - **deps:** Update rust crate tokio to v1.54.2
+- **deps:** Update rust (cargo) dependencies
+- **deps:** Update rust (cargo) dependencies
+- **deps:** Update rust crate trillium to v1.5.1
 
 ### Fixed
 
 - Allow BSD-2-Clause license
+- **cargo-make:** Resolve npm.cmd on Windows
+- **monitor:** Make the inventory end-to-end test robust under load
 
 ### Internal
 
 - Run CI in Linux too
 - Raise MSRV to 1.98 for Option::map_or_default in trillium-http
 - **perf:** Gate transport A/B against the PR base commit
+- **changelog:** Regenerate CHANGELOG.md on every push to main
+- **release:** Create the GitHub Release from CHANGELOG.md on tag push
 
 ### Performance
 
@@ -50,6 +58,7 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 ### Tests
 
 - **proptest:** Add property-based tests across wire, rx and gateway
+- **interceptors:** Add unit tests for interceptor hooks and response emitters
 
 ## [0.5.5] - 2026-12-07
 
@@ -525,3 +534,4 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 - Add renovate conf
 
 ## [0.1.0] - 2026-08-27
+

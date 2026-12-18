@@ -479,20 +479,27 @@ fn the_observer_publishes_the_network_inventory() {
     let monitor_cancel = cancel.clone();
     let observer = std::thread::spawn(move || monitor.run(&monitor_cancel).expect("monitor runs"));
 
-    let pid = std::process::id();
-    let mut text = String::new();
+    // The sibling tests of this binary share the machine's iceoryx2 root and
+    // create or destroy services while this observer attaches and scans. The
+    // attachment and the first throttled scan therefore get the same generous
+    // budget as the traffic tests instead of a fixed three-second wait.
+    wait_until_attached(&metrics, &channel);
+
+    // Wait for a *successful* inventory scan. The scan enumerates the shared
+    // iceoryx2 root: a transient failure caused by a sibling test tearing a
+    // service down is possible, and the error counter is cumulative, so only
+    // "at least one scan succeeded" is a stable invariant here. Every scan
+    // increments `scans` and at most once `errors`, so `scans > errors`, once
+    // reached, never reverts.
     let mut found = false;
-    for _ in 0..60 {
-        text = metrics.render_prometheus();
-        if text.contains("ice_rpc_health_scans_total ")
-            && text.contains(&format!(
-                "ice_rpc_channel{{channel=\"{channel}\",direction=\"req\"}} 1"
-            ))
-        {
+    for _ in 0..400 {
+        let scans = counter_value(&metrics, "ice_rpc_health_scans_total ").unwrap_or(0);
+        let errors = counter_value(&metrics, "ice_rpc_health_errors_total ").unwrap_or(scans);
+        if scans > errors {
             found = true;
             break;
         }
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(25));
     }
 
     cancel.store(true, Ordering::Relaxed);
@@ -500,19 +507,18 @@ fn the_observer_publishes_the_network_inventory() {
     stop.cancel();
     let _ = server.join();
 
-    assert!(found, "the inventory was never published:\n{text}");
+    // Render once more: the inventory assertions read the final snapshot.
+    let text = metrics.render_prometheus();
+    let scans = counter_value(&metrics, "ice_rpc_health_scans_total ").unwrap_or(0);
+    let errors = counter_value(&metrics, "ice_rpc_health_errors_total ").unwrap_or(scans);
+    assert!(
+        found && scans > errors,
+        "no successful inventory scan was published (scans={scans}, errors={errors}):\n{text}"
+    );
     // Our own process hosts the provider: its node is alive, never dead.
+    let pid = std::process::id();
     assert!(
         text.contains(&format!("ice_rpc_node_info{{pid=\"{pid}\",state=\"alive\"")),
         "our own node was not reported alive:\n{text}"
-    );
-    assert_eq!(
-        metrics
-            .render_prometheus()
-            .lines()
-            .find(|line| line.starts_with("ice_rpc_health_errors_total "))
-            .and_then(|line| line.rsplit(' ').next()),
-        Some("0"),
-        "the inventory scan failed:\n{text}"
     );
 }

@@ -17,6 +17,7 @@ fn gen_facade_symbols_resolve() {
     use ice_rpc::codegen::{
         _ProviderService,
         AllocationPolicy,
+        ChannelConfig,
         CollectEmitter,
         DEFAULT_MAX_LOANED_SAMPLES,
         DEFAULT_MAX_SLICE_LEN,
@@ -49,9 +50,7 @@ fn gen_facade_symbols_resolve() {
         channel,
         clear_ipc_cleanup,
         collect_values,
-        declare_channel_allocation_policy,
-        declare_channel_max_loaned_samples,
-        declare_channel_max_slice_len,
+        declare_channel,
         decode_aligned,
         first_event,
         first_json,

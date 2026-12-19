@@ -143,3 +143,77 @@ pub fn expand_main(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStr
         }
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::expand_main;
+    use proc_macro2::TokenStream;
+    use quote::quote;
+
+    fn expand(attr: TokenStream, item: TokenStream) -> String {
+        expand_main(attr, item)
+            .expect("expansion should succeed")
+            .to_string()
+    }
+
+    #[test]
+    fn main_default_uses_the_agnostic_driver() {
+        let out = expand(
+            quote! {},
+            quote! { async fn main() -> Result<(), String> { Ok(()) } },
+        );
+        assert!(out.contains("ice_rpc :: rt :: block_on"), "{out}");
+        assert!(out.contains("ice_rpc :: codegen :: init ()"), "{out}");
+        assert!(out.contains("-> Result < () , String >"), "{out}");
+        assert!(
+            out.starts_with("fn main"),
+            "the generated main must be sync: {out}"
+        );
+        assert!(!out.contains("async fn main"), "{out}");
+    }
+
+    #[test]
+    fn main_tokio_builds_a_tokio_runtime() {
+        let out = expand(quote! { tokio }, quote! { async fn main() {} });
+        assert!(out.contains("new_multi_thread"), "{out}");
+        assert!(!out.contains("ice_rpc :: rt :: block_on"), "{out}");
+    }
+
+    #[test]
+    fn main_custom_driver_is_used_verbatim() {
+        let out = expand(quote! { smol::block_on }, quote! { async fn main() {} });
+        assert!(out.contains("smol :: block_on"), "{out}");
+    }
+
+    #[test]
+    fn main_wraps_body_in_an_inner_async_block() {
+        let out = expand(quote! {}, quote! { async fn main() {} });
+        // After the awaited body, so an early `return` cannot skip it.
+        let shutdown = out.find("shutdown").expect("shutdown() missing");
+        let body_await = out.find(". await").expect("body await missing");
+        assert!(body_await < shutdown, "{out}");
+    }
+
+    #[test]
+    fn main_rejects_a_synchronous_function() {
+        let err = expand_main(quote! {}, quote! { fn main() {} }).unwrap_err();
+        assert!(err.to_string().contains("async fn main"));
+    }
+
+    #[test]
+    fn main_rt_none_wraps_a_synchronous_main() {
+        let out = expand(quote! { rt-none }, quote! { fn main() {} });
+        assert!(out.contains("ice_rpc :: codegen :: init ()"), "{out}");
+        assert!(out.contains("shutdown_blocking"), "{out}");
+        assert!(out.starts_with("fn main"), "{out}");
+        // No runtime, no future: nothing `async`, nothing `block_on`.
+        assert!(!out.contains("async"), "{out}");
+        assert!(!out.contains("block_on"), "{out}");
+    }
+
+    #[test]
+    fn main_rt_none_rejects_an_async_function() {
+        let err = expand_main(quote! { rt-none }, quote! { async fn main() {} }).unwrap_err();
+        assert!(err.to_string().contains("synchronous"), "{err}");
+    }
+}

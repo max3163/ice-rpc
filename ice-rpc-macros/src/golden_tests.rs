@@ -33,7 +33,7 @@
 //! merge: a substring check instead of three more files to review.
 //!
 //! The expansion depends on which optional blocks a build asks for. That set is
-//! passed to [`expand_service_with`](crate::expand_service_with) as a value
+//! passed to [`expand_service_with`](crate::service::expand_service_with) as a value
 //! instead of being read from `cfg!` inside the generators, which is what makes
 //! this test deterministic: it expands the same trait with the **same three
 //! sets** — none, the observer decoder alone, and everything — whatever features
@@ -111,7 +111,7 @@ fn golden_file(base: &str, label: &str) -> String {
 
 /// Expands a `#[service]` declaration and returns its pretty-printed form.
 fn render(features: Features, attr: TokenStream, item: TokenStream) -> String {
-    let expanded = crate::expand_service_with(attr, item, features);
+    let expanded = crate::service::expand_service_with(attr, item, features);
     let file = syn::parse2::<syn::File>(expanded)
         .expect("the #[service] expansion must parse as a whole file");
     prettyplease::unparse(&file)
@@ -305,7 +305,7 @@ fn the_max_loaned_samples_parameter_selects_the_channel_limit() {
     let default = compact(&render(NONE, quote! { "Calc" }, CALCULATOR()));
     assert!(
         default.contains(
-            "declare_channel_max_loaned_samples(\"Calc\",ice_rpc::codegen::DEFAULT_MAX_LOANED_SAMPLES,)"
+            "declare_channel(\"Calc\",ice_rpc::codegen::ChannelConfig::new(ice_rpc::codegen::DEFAULT_MAX_SLICE_LEN,ice_rpc::codegen::DEFAULT_MAX_LOANED_SAMPLES,"
         ),
         "a service without `max_loaned_samples` keeps the runtime default: {default}"
     );
@@ -316,7 +316,9 @@ fn the_max_loaned_samples_parameter_selects_the_channel_limit() {
         CALCULATOR(),
     ));
     assert!(
-        explicit.contains("declare_channel_max_loaned_samples(\"Calc\",8usize)"),
+        explicit.contains(
+            "ice_rpc::codegen::ChannelConfig::new(ice_rpc::codegen::DEFAULT_MAX_SLICE_LEN,8usize,"
+        ),
         "an explicit loan limit reaches the channel declaration: {explicit}"
     );
 }
@@ -328,7 +330,7 @@ fn the_allocation_parameter_selects_the_channel_policy() {
     let grow = compact(&render(NONE, quote! { "Calc" }, CALCULATOR()));
     assert!(
         grow.contains(
-            "declare_channel_allocation_policy(\"Calc\",ice_rpc::codegen::AllocationPolicy::Grow,)"
+            "declare_channel(\"Calc\",ice_rpc::codegen::ChannelConfig::new(ice_rpc::codegen::DEFAULT_MAX_SLICE_LEN,ice_rpc::codegen::DEFAULT_MAX_LOANED_SAMPLES,ice_rpc::codegen::AllocationPolicy::Grow,"
         ),
         "a service without `allocation` grows by default: {grow}"
     );

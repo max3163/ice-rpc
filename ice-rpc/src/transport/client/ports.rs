@@ -345,9 +345,8 @@ fn open_consumer_ports(channel: &str) -> Result<Option<Arc<ConsumerPorts>>, RpcE
     };
 
     // Declared by the service before its ports were opened (see
-    // `declare_channel_max_slice_len`, `declare_channel_max_loaned_samples` and
-    // `declare_channel_allocation_policy`); other publisher settings come from
-    // the iceoryx2 configuration.
+    // `declare_channel`); other publisher settings come from the iceoryx2
+    // configuration.
     let max_slice_len = super::super::channel_max_slice_len(channel);
     let max_loaned_samples = super::super::channel_max_loaned_samples(channel);
     let allocation_strategy = super::super::channel_allocation_strategy(channel);

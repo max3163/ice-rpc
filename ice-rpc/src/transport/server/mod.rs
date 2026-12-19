@@ -92,9 +92,8 @@ pub(super) fn open_channel_ports(
         .create()
         .map_err(|e| transport_error("request listener", e))?;
     // Declared by the service before its ports were opened (see
-    // `declare_channel_max_slice_len`, `declare_channel_max_loaned_samples` and
-    // `declare_channel_allocation_policy`); other publisher settings come from
-    // the iceoryx2 configuration.
+    // `declare_channel`); other publisher settings come from the iceoryx2
+    // configuration.
     let publisher = response_service
         .publisher_builder()
         .initial_max_slice_len(max_slice_len)

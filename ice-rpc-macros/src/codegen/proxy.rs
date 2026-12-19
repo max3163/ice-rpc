@@ -2,31 +2,16 @@
 
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
-use syn::{Ident, Visibility};
+use syn::Ident;
 
+use super::ServiceGenContext;
+use super::channel::gen_channel_declaration;
 use crate::model::RpcMethod;
 
 /// Proxy generation parameters.
 pub struct ProxyGenInput<'a> {
-    pub trait_name: &'a Ident,
-    pub visibility: &'a Visibility,
-    pub proxy_name: &'a Ident,
-    pub mode_name: &'a Ident,
-    pub init_default_name: &'a Ident,
-    pub logical_name_lit: &'a str,
-    /// Channel the service belongs to (the `group` of `#[service]`).
-    pub group: &'a TokenStream,
-    /// Expression of the initial slice length of the channel's publishers
-    /// (`#[service(max_slice_len = N)]`, or the runtime default).
-    pub max_slice_len: &'a TokenStream,
-    /// Expression of the channel's publisher loan limit
-    /// (`#[service(max_loaned_samples = N)]`, or the runtime default).
-    pub max_loaned_samples: &'a TokenStream,
-    /// Expression of the channel's allocation policy
-    /// (`#[service(allocation = "grow" | "fixed")]`, or the runtime default).
-    pub allocation_policy: &'a TokenStream,
-    /// Expression of the shared [`ServiceRef`] of the service (id + version).
-    pub service_ref: &'a TokenStream,
+    /// Per-service tokens shared by every generator.
+    pub context: &'a ServiceGenContext<'a>,
     pub node_methods: &'a [TokenStream],
     /// Blocking twins (`{method}_blocking`) emitted on the **inherent** impl, one
     /// per method when the `blocking` parameter of `#[service]` is set.
@@ -37,44 +22,41 @@ pub struct ProxyGenInput<'a> {
     /// one for a `proxy.method(..)`, so a consumer gets the useful
     /// `Result<bool, RpcError>` while `dyn Trait` keeps the notification shape.
     pub oneway_calls: &'a [TokenStream],
-    /// Whether the `ProviderJson` mode and its constructor belong to the
-    /// expansion (the `json` block).
-    pub json_provider: bool,
     /// One JSON `ServiceDispatcher::method(...)` registration per RPC method.
     ///
     /// They are consumed by [`provide_json`](gen_proxy), **not** by `init()`:
     /// building the dispatcher is the only code that names the JSON handlers, so
     /// a binary that never constructs a `ProviderJson` proxy does not link them.
-    /// Empty when `json_provider` is unset.
+    /// Empty when the context's `json_provider` is unset.
     pub json_provider_methods: &'a [TokenStream],
 }
 
 /// Generates the `{Trait}Proxy` (smart node) with its Provider, Consumer
 /// and ProviderJson modes, as well as the constructors.
 pub fn gen_proxy(input: &ProxyGenInput<'_>) -> TokenStream {
-    let ProxyGenInput {
+    let context = *input.context;
+    let ServiceGenContext {
         trait_name,
-        visibility,
         proxy_name,
         mode_name,
         init_default_name,
-        logical_name_lit,
+        visibility,
+        logical_name,
         group,
-        max_slice_len,
-        max_loaned_samples,
-        allocation_policy,
         service_ref,
-        node_methods,
-        blocking_methods,
-        oneway_calls,
         json_provider,
-        json_provider_methods,
-    } = input;
+        ..
+    } = context;
+    let node_methods = input.node_methods;
+    let blocking_methods = input.blocking_methods;
+    let oneway_calls = input.oneway_calls;
+    let json_provider_methods = input.json_provider_methods;
+    let channel_declaration = gen_channel_declaration(&context);
 
     // A whole variant, not a flag: without the feature the proxy must not advertise
     // a mode it cannot serve. It carries the built dispatcher, opaque here, so no
     // JSON symbol is reachable from the lifecycle code.
-    let json_variant = if *json_provider {
+    let json_variant = if json_provider {
         quote! {
             ProviderJson {
                 dispatcher: Option<Box<ice_rpc::codegen::ServiceDispatcher>>,
@@ -85,7 +67,7 @@ pub fn gen_proxy(input: &ProxyGenInput<'_>) -> TokenStream {
     };
 
     // Unused when the bridge is not linked, and the proxy is `pub`.
-    let json_allow = if *json_provider {
+    let json_allow = if json_provider {
         quote! { #[allow(dead_code)] }
     } else {
         quote! {}
@@ -93,7 +75,7 @@ pub fn gen_proxy(input: &ProxyGenInput<'_>) -> TokenStream {
 
     // A native `Provider` answers in-process; `Consumer` crosses the bus and
     // `ProviderJson` refuses direct calls, so only `Provider` exposes this view.
-    let service_consumer_local_json = if *json_provider {
+    let service_consumer_local_json = if json_provider {
         quote! {
             fn local_json_view(
                 self: std::sync::Arc<Self>,
@@ -115,7 +97,7 @@ pub fn gen_proxy(input: &ProxyGenInput<'_>) -> TokenStream {
         quote! {}
     };
 
-    let provide_json = if *json_provider {
+    let provide_json = if json_provider {
         quote! {
             /// Builds the proxy of the `ProviderJson` mode: the Node.js host
             /// implements the methods, and each call is bridged to it over IPC.
@@ -164,7 +146,7 @@ pub fn gen_proxy(input: &ProxyGenInput<'_>) -> TokenStream {
         #json_allow
         impl #proxy_name {
             /// Logical name of the service, injected by the `#[service]` macro.
-            pub const SERVICE_NAME: &'static str = #logical_name_lit;
+            pub const SERVICE_NAME: &'static str = #logical_name;
 
             /// Channel the service is registered on, injected by the `#[service]`
             /// macro.
@@ -208,18 +190,9 @@ pub fn gen_proxy(input: &ProxyGenInput<'_>) -> TokenStream {
             }
 
             #visibility fn consume() -> std::sync::Arc<Self> {
-                // The channel's publishers are sized and configured from these
-                // two declarations, so a consumer observes the same policy as
-                // the provider.
-                ice_rpc::codegen::declare_channel_max_slice_len(#group, #max_slice_len);
-                ice_rpc::codegen::declare_channel_max_loaned_samples(
-                    #group,
-                    #max_loaned_samples,
-                );
-                ice_rpc::codegen::declare_channel_allocation_policy(
-                    #group,
-                    #allocation_policy,
-                );
+                // The channel's publishers are sized and configured from the
+                // same declaration as the provider.
+                #channel_declaration
                 std::sync::Arc::new(Self {
                     deps: vec![],
                     mode: ice_rpc::codegen::async_lock::RwLock::new(#mode_name::Consumer),
@@ -284,25 +257,33 @@ pub fn gen_proxy(input: &ProxyGenInput<'_>) -> TokenStream {
 
 /// Parameters of one proxy delegation method.
 pub struct ProxyMethodGenInput<'a> {
+    /// Per-service tokens shared by every generator.
+    pub context: &'a ServiceGenContext<'a>,
     /// The RPC method being delegated to.
     pub method: &'a RpcMethod,
-    /// The generated request enum (`{Trait}Request`).
-    pub req_enum_name: &'a Ident,
-    /// Channel the request is published on (the `group` of `#[service]`), as
-    /// tokens: a literal or a path to a shared constant.
-    pub group: &'a TokenStream,
-    /// The generated mode enum (`{Trait}Mode`).
-    pub mode_name: &'a Ident,
-    /// The service identity constant: `<Proxy>::SERVICE`.
-    pub service_ref: &'a TokenStream,
-    /// The service **name** constant: `<Proxy>::SERVICE_NAME`.
-    pub service_name: &'a TokenStream,
-    /// Visibility of the proxy type, carried onto the inherent blocking twin.
-    pub visibility: &'a Visibility,
-    /// Whether the `ProviderJson` arm belongs to the expansion.
-    pub json_provider: bool,
-    /// Whether the service opted out of spans (`#[service(..., no_tracing)]`).
-    pub no_tracing: bool,
+}
+
+/// Builds the `ProviderJson` match arm of a generated caller.
+///
+/// The arm only exists when the JSON block is part of the expansion; `body` is
+/// what the arm answers for the caller shape being generated.
+fn provider_json_arm(mode_name: &Ident, json_provider: bool, body: TokenStream) -> TokenStream {
+    if json_provider {
+        quote! {
+            #mode_name::ProviderJson { .. } => { #body },
+        }
+    } else {
+        quote! {}
+    }
+}
+
+/// The direct-call wrapper of this service: traced unless it opted out.
+fn local_scope(no_tracing: bool) -> TokenStream {
+    if no_tracing {
+        quote! { ice_rpc::codegen::local_call_scoped_untraced }
+    } else {
+        quote! { ice_rpc::codegen::local_call_scoped }
+    }
 }
 
 /// The IPC call of one method, shared by the delegating method and its blocking
@@ -313,13 +294,14 @@ pub struct ProxyMethodGenInput<'a> {
 /// the blocking twin keeps the synchronous call — waiting on its own thread is the
 /// whole contract there.
 fn gen_call_expr(input: &ProxyMethodGenInput<'_>, awaits: bool) -> TokenStream {
-    let ProxyMethodGenInput {
-        method,
+    let context = *input.context;
+    let ServiceGenContext {
         req_enum_name,
         group,
         service_ref,
         ..
-    } = input;
+    } = context;
+    let method = input.method;
     let var_name = &method.var_name;
     let arg_names = &method.arg_names;
     let ok_type = &method.ok_type;
@@ -369,15 +351,16 @@ fn gen_call_expr(input: &ProxyMethodGenInput<'_>, awaits: bool) -> TokenStream {
 /// In ProviderJson mode — only when `json_provider` is set — returns an error: the
 /// calls go through IPC to the channel the bridge registered.
 pub fn gen_proxy_method(input: &ProxyMethodGenInput<'_>) -> TokenStream {
-    let ProxyMethodGenInput {
-        method,
+    let context = *input.context;
+    let ServiceGenContext {
         mode_name,
         service_ref,
         service_name,
         json_provider,
         no_tracing,
         ..
-    } = input;
+    } = context;
+    let method = input.method;
     let fn_name = &method.fn_name;
     let arg_names = &method.arg_names;
     let arg_types = &method.arg_types;
@@ -385,23 +368,16 @@ pub fn gen_proxy_method(input: &ProxyMethodGenInput<'_>) -> TokenStream {
     // The exposed name labels the span/log; the call still uses the Rust name.
     let method_name_str = method.wire_name.clone();
 
-    let local_scope = if *no_tracing {
-        quote! { ice_rpc::codegen::local_call_scoped_untraced }
-    } else {
-        quote! { ice_rpc::codegen::local_call_scoped }
-    };
-
-    let json_arm = if *json_provider {
+    let local_scope = local_scope(no_tracing);
+    let json_arm = provider_json_arm(
+        mode_name,
+        json_provider,
         quote! {
-            #mode_name::ProviderJson { .. } => {
-                ice_rpc::Observable::from_technical_error(ice_rpc::RpcError::Internal(
-                    "ProviderJson: direct calls are not supported — use IPC".into()
-                ))
-            }
-        }
-    } else {
-        quote! {}
-    };
+            ice_rpc::Observable::from_technical_error(ice_rpc::RpcError::Internal(
+                "ProviderJson: direct calls are not supported — use IPC".into()
+            ))
+        },
+    );
 
     let call = gen_call_expr(input, true);
 
@@ -434,8 +410,8 @@ pub fn gen_proxy_method(input: &ProxyMethodGenInput<'_>) -> TokenStream {
 /// future, and the Provider arm drives the in-process call with
 /// [`ice_rpc::rt::block_on`], the one future the light facade keeps.
 pub fn gen_proxy_blocking_method(input: &ProxyMethodGenInput<'_>) -> TokenStream {
-    let ProxyMethodGenInput {
-        method,
+    let context = *input.context;
+    let ServiceGenContext {
         mode_name,
         service_ref,
         service_name,
@@ -443,7 +419,8 @@ pub fn gen_proxy_blocking_method(input: &ProxyMethodGenInput<'_>) -> TokenStream
         json_provider,
         no_tracing,
         ..
-    } = input;
+    } = context;
+    let method = input.method;
     let fn_name = &method.fn_name;
     let arg_names = &method.arg_names;
     let arg_types = &method.arg_types;
@@ -452,28 +429,22 @@ pub fn gen_proxy_blocking_method(input: &ProxyMethodGenInput<'_>) -> TokenStream
     let method_name_str = method.wire_name.clone();
     let blocking_name = format_ident!("{}_blocking", fn_name);
 
-    let local_scope = if *no_tracing {
-        quote! { ice_rpc::codegen::local_call_scoped_untraced }
-    } else {
-        quote! { ice_rpc::codegen::local_call_scoped }
-    };
+    let local_scope = local_scope(no_tracing);
     let blocking_doc = format!(
         "Blocking twin of [`{fn_name}`]: reads the mode without an `.await` and \
          returns the response stream directly, for a caller that runs no async \
          runtime."
     );
 
-    let json_arm = if *json_provider {
+    let json_arm = provider_json_arm(
+        mode_name,
+        json_provider,
         quote! {
-            #mode_name::ProviderJson { .. } => {
-                ice_rpc::Observable::from_technical_error(ice_rpc::RpcError::Internal(
-                    "ProviderJson: direct calls are not supported — use IPC".into()
-                ))
-            }
-        }
-    } else {
-        quote! {}
-    };
+            ice_rpc::Observable::from_technical_error(ice_rpc::RpcError::Internal(
+                "ProviderJson: direct calls are not supported — use IPC".into()
+            ))
+        },
+    );
 
     let call = gen_call_expr(input, false);
 
@@ -499,33 +470,23 @@ pub fn gen_proxy_blocking_method(input: &ProxyMethodGenInput<'_>) -> TokenStream
 
 /// Parameters of one **one-way** proxy method.
 pub struct ProxyOnewayGenInput<'a> {
+    /// Per-service tokens shared by every generator.
+    pub context: &'a ServiceGenContext<'a>,
     /// The RPC method delegated to.
     pub method: &'a RpcMethod,
-    /// The generated request enum (`{Trait}Request`).
-    pub req_enum_name: &'a Ident,
-    /// Channel the request is published on (the `group` of `#[service]`), as
-    /// tokens: a literal or a path to a shared constant.
-    pub group: &'a TokenStream,
-    /// The generated mode enum (`{Trait}Mode`).
-    pub mode_name: &'a Ident,
-    /// Visibility of the proxy type.
-    pub visibility: &'a Visibility,
-    /// Whether the `ProviderJson` arm belongs to the expansion.
-    pub json_provider: bool,
-    /// The service identity constant: `<Proxy>::SERVICE`.
-    pub service_ref: &'a TokenStream,
 }
 
 /// The synchronous one-way call of one method, shared by the trait
 /// implementation and the inherent caller.
 fn gen_oneway_call_expr(input: &ProxyOnewayGenInput<'_>) -> TokenStream {
-    let ProxyOnewayGenInput {
-        method,
+    let context = *input.context;
+    let ServiceGenContext {
         req_enum_name,
         group,
         service_ref,
         ..
-    } = input;
+    } = context;
+    let method = input.method;
     let var_name = &method.var_name;
     let arg_names = &method.arg_names;
     let method_id = method.method_id;
@@ -551,29 +512,28 @@ fn gen_oneway_call_expr(input: &ProxyOnewayGenInput<'_>) -> TokenStream {
 /// answer has nowhere to go here, which is why the inherent caller below exists —
 /// `proxy.method(..)` resolves to *it*, not to this.
 pub fn gen_proxy_oneway_method(input: &ProxyOnewayGenInput<'_>) -> TokenStream {
-    let ProxyOnewayGenInput {
-        method,
+    let context = *input.context;
+    let ServiceGenContext {
         mode_name,
         json_provider,
         ..
-    } = input;
+    } = context;
+    let method = input.method;
     let fn_name = &method.fn_name;
     let arg_names = &method.arg_names;
     let arg_types = &method.arg_types;
 
-    let json_arm = if *json_provider {
+    let json_arm = provider_json_arm(
+        mode_name,
+        json_provider,
         quote! {
-            #mode_name::ProviderJson { .. } => {
-                // A notification cannot go through the bridge: there is no answer.
-                ice_rpc::codegen::log::warn!(
-                    "[{}] a one-way method cannot be served in ProviderJson mode",
-                    <Self as ice_rpc::codegen::ServiceNamed>::SERVICE_NAME
-                );
-            }
-        }
-    } else {
-        quote! {}
-    };
+            // A notification cannot go through the bridge: there is no answer.
+            ice_rpc::codegen::log::warn!(
+                "[{}] a one-way method cannot be served in ProviderJson mode",
+                <Self as ice_rpc::codegen::ServiceNamed>::SERVICE_NAME
+            );
+        },
+    );
 
     let call = gen_oneway_call_expr(input);
 
@@ -601,13 +561,14 @@ pub fn gen_proxy_oneway_method(input: &ProxyOnewayGenInput<'_>) -> TokenStream {
 /// driven with `rt::block_on` — the primitive the `{method}_blocking` twins use —
 /// and the sample counts as delivered, since the sink is right there.
 pub fn gen_proxy_oneway_call(input: &ProxyOnewayGenInput<'_>) -> TokenStream {
-    let ProxyOnewayGenInput {
-        method,
+    let context = *input.context;
+    let ServiceGenContext {
         mode_name,
         visibility,
         json_provider,
         ..
-    } = input;
+    } = context;
+    let method = input.method;
     let fn_name = &method.fn_name;
     let arg_names = &method.arg_names;
     let arg_types = &method.arg_types;
@@ -619,15 +580,15 @@ pub fn gen_proxy_oneway_call(input: &ProxyOnewayGenInput<'_>) -> TokenStream {
          implementation is called and the answer is always `Ok(true)`."
     );
 
-    let json_arm = if *json_provider {
+    let json_arm = provider_json_arm(
+        mode_name,
+        json_provider,
         quote! {
-            #mode_name::ProviderJson { .. } => Err(ice_rpc::RpcError::Internal(
+            Err(ice_rpc::RpcError::Internal(
                 "ProviderJson: direct calls are not supported — use IPC".into()
-            )),
-        }
-    } else {
-        quote! {}
-    };
+            ))
+        },
+    );
 
     let call = gen_oneway_call_expr(input);
 

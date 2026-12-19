@@ -439,7 +439,7 @@ pub struct ServiceModel {
 /// (`#[name = "GetName"]`). Returns `None` when the attribute is absent, so the
 /// caller falls back to the Rust method name. The attribute is consumed here and
 /// stripped from the trait before it is re-emitted (see
-/// [`strip_method_name_attrs`](crate::strip_method_name_attrs)), so the compiler
+/// [`strip_method_name_attrs`](crate::service::strip_method_name_attrs)), so the compiler
 /// never sees it.
 fn read_wire_name(method: &syn::TraitItemFn) -> syn::Result<Option<String>> {
     let mut found: Option<String> = None;

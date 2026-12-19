@@ -17,6 +17,7 @@ use proc_macro2::TokenStream;
 use quote::quote;
 use syn::{Ident, Type, Visibility};
 
+use super::ServiceGenContext;
 use crate::model::RpcMethod;
 
 /// Common parameters of the JSON generation.
@@ -567,13 +568,17 @@ fn gen_arg_extraction(fn_name_str: &str, arg_names: &[Ident], arg_types: &[Type]
 /// proxy already exposes and hands them over as function pointers. That is what
 /// keeps one copy of the handler per binary instead of one per method.
 ///
-/// `no_tracing` selects the `_untraced` twin of each handler, which installs the
-/// call context without opening a span.
+/// `context.no_tracing` selects the `_untraced` twin of each handler, which
+/// installs the call context without opening a span.
 pub fn gen_json_provider_method(
-    proxy_name: &Ident,
+    context: &ServiceGenContext<'_>,
     method: &RpcMethod,
-    no_tracing: bool,
 ) -> TokenStream {
+    let ServiceGenContext {
+        proxy_name,
+        no_tracing,
+        ..
+    } = *context;
     // The exposed name labels the span; the transport routes on the id.
     let method_name_str = method.wire_name.clone();
     // The model computed the wire id once; the name stays for the span.

@@ -279,11 +279,13 @@ impl DatabaseApiProxy {
         })
     }
     pub fn consume() -> std::sync::Arc<Self> {
-        ice_rpc::codegen::declare_channel_max_slice_len("db", 4096usize);
-        ice_rpc::codegen::declare_channel_max_loaned_samples("db", 8usize);
-        ice_rpc::codegen::declare_channel_allocation_policy(
+        ice_rpc::codegen::declare_channel(
             "db",
-            ice_rpc::codegen::AllocationPolicy::Fixed,
+            ice_rpc::codegen::ChannelConfig::new(
+                4096usize,
+                8usize,
+                ice_rpc::codegen::AllocationPolicy::Fixed,
+            ),
         );
         std::sync::Arc::new(Self {
             deps: vec![],
@@ -612,11 +614,13 @@ impl ice_rpc::codegen::ServiceLifecycle for DatabaseApiProxy {
                     );
                     return false;
                 };
-                ice_rpc::codegen::declare_channel_max_slice_len("db", 4096usize);
-                ice_rpc::codegen::declare_channel_max_loaned_samples("db", 8usize);
-                ice_rpc::codegen::declare_channel_allocation_policy(
+                ice_rpc::codegen::declare_channel(
                     "db",
-                    ice_rpc::codegen::AllocationPolicy::Fixed,
+                    ice_rpc::codegen::ChannelConfig::new(
+                        4096usize,
+                        8usize,
+                        ice_rpc::codegen::AllocationPolicy::Fixed,
+                    ),
                 );
                 if let Err(e) = ice_rpc::codegen::register_native_service(
                     "db",
@@ -644,11 +648,13 @@ impl ice_rpc::codegen::ServiceLifecycle for DatabaseApiProxy {
                     let dispatcher = DatabaseApiProxy::native_dispatcher(
                         local_impl.clone(),
                     );
-                    ice_rpc::codegen::declare_channel_max_slice_len("db", 4096usize);
-                    ice_rpc::codegen::declare_channel_max_loaned_samples("db", 8usize);
-                    ice_rpc::codegen::declare_channel_allocation_policy(
+                    ice_rpc::codegen::declare_channel(
                         "db",
-                        ice_rpc::codegen::AllocationPolicy::Fixed,
+                        ice_rpc::codegen::ChannelConfig::new(
+                            4096usize,
+                            8usize,
+                            ice_rpc::codegen::AllocationPolicy::Fixed,
+                        ),
                     );
                     if let Err(e) = ice_rpc::codegen::register_native_service(
                         "db",

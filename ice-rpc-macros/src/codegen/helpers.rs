@@ -63,92 +63,42 @@ pub(crate) fn is_unit_type(ty: &Type) -> bool {
 
 /// Extracts the `(OkType, ErrType)` types from the return type of an RPC method.
 ///
-/// Supports the forms:
-/// - `Observable<T, E>`
-/// - `Result<Observable<T, E>, _>`
-/// - `Result<Receiver<Event<T, E>>, _>`
+/// The only supported form is `Observable<T, E>`; `Observable` may be written
+/// through any path (`ice_rpc::Observable<T, E>`), matched on its last segment.
 ///
 /// # Returns
 /// Tuple `(OkType, ErrType)` as `Box<Type>`.
 ///
 /// # Errors
 /// Returns a [`syn::Error`] spanned on the offending type when the shape is not
-/// one of the supported ones. The caller turns it into a `compile_error!`
-/// pointing at the method, instead of panicking inside the macro.
+/// `Observable<T, E>`. The caller turns it into a `compile_error!` pointing at
+/// the method, instead of panicking inside the macro.
 pub fn extract_rpc_result_types(ty: &Type) -> syn::Result<(Box<Type>, Box<Type>)> {
-    if let Some((t, e)) = extract_two_generic_args(ty) {
-        return Ok((Box::new(t.clone()), Box::new(e.clone())));
+    let invalid =
+        || syn::Error::new_spanned(ty, "invalid RPC return type: expected `Observable<T, E>`");
+
+    let Type::Path(type_path) = ty else {
+        return Err(invalid());
+    };
+    let Some(last_segment) = type_path.path.segments.last() else {
+        return Err(invalid());
+    };
+    if last_segment.ident != "Observable" {
+        return Err(invalid());
     }
-
-    let ok_type = extract_first_generic_arg(ty).ok_or_else(|| {
-        syn::Error::new_spanned(
-            ty,
-            "invalid RPC return type: expected `Observable<T, E>`, \
-             `Result<Observable<T, E>, _>` or `Result<Event<T, E>, _>`",
-        )
-    })?;
-
-    if let Some((t, e)) = extract_two_generic_args(ok_type) {
-        return Ok((Box::new(t.clone()), Box::new(e.clone())));
+    let PathArguments::AngleBracketed(arguments) = &last_segment.arguments else {
+        return Err(invalid());
+    };
+    if arguments.args.len() != 2 {
+        return Err(invalid());
     }
-
-    let rpc_event = extract_first_generic_arg(ok_type).ok_or_else(|| {
-        syn::Error::new_spanned(
-            ty,
-            "invalid RPC return type: the success type must be `Observable<T, E>` \
-             or `Event<T, E>`",
-        )
-    })?;
-
-    let (t_type, e_type) = extract_two_generic_args(rpc_event).ok_or_else(|| {
-        syn::Error::new_spanned(
-            rpc_event,
-            "the event type must have exactly two generic parameters: `<T, E>`",
-        )
-    })?;
-
-    Ok((Box::new(t_type.clone()), Box::new(e_type.clone())))
-}
-
-/// Extracts the first generic argument of a path type.
-///
-/// # Returns
-/// * `Some(&Type)` — The first generic argument.
-/// * `None` if the type has no generics.
-pub fn extract_first_generic_arg(ty: &Type) -> Option<&Type> {
-    if let Type::Path(type_path) = ty {
-        let last_seg = type_path.path.segments.last()?;
-        if let PathArguments::AngleBracketed(ref args) = last_seg.arguments
-            && let Some(GenericArgument::Type(inner)) = args.args.first()
-        {
-            return Some(inner);
-        }
-    }
-    None
-}
-
-/// Extracts the first two generic arguments of a path type.
-///
-/// # Returns
-/// * `Some((&Type, &Type))` — The first two arguments.
-/// * `None` if the type has fewer than 2 generics.
-pub fn extract_two_generic_args(ty: &Type) -> Option<(&Type, &Type)> {
-    if let Type::Path(type_path) = ty {
-        let last_seg = type_path.path.segments.last()?;
-        if let PathArguments::AngleBracketed(ref args) = last_seg.arguments {
-            let mut iter = args.args.iter();
-            let first = match iter.next()? {
-                GenericArgument::Type(t) => t,
-                _ => return None,
-            };
-            let second = match iter.next()? {
-                GenericArgument::Type(t) => t,
-                _ => return None,
-            };
-            return Some((first, second));
-        }
-    }
-    None
+    let mut args = arguments.args.iter();
+    let (Some(GenericArgument::Type(ok_type)), Some(GenericArgument::Type(err_type))) =
+        (args.next(), args.next())
+    else {
+        return Err(invalid());
+    };
+    Ok((Box::new(ok_type.clone()), Box::new(err_type.clone())))
 }
 
 #[cfg(test)]
@@ -197,42 +147,6 @@ mod tests {
     }
 
     #[test]
-    fn extract_first_generic_arg_from_option() {
-        let ty: syn::Type = parse_quote! { Option<String> };
-        let arg = extract_first_generic_arg(&ty);
-        assert!(arg.is_some());
-    }
-
-    #[test]
-    fn extract_first_generic_arg_no_generics() {
-        let ty: syn::Type = parse_quote! { String };
-        let arg = extract_first_generic_arg(&ty);
-        assert!(arg.is_none());
-    }
-
-    #[test]
-    fn extract_two_generic_args_from_result() {
-        let ty: syn::Type = parse_quote! { Result<i32, String> };
-        let (first, second) = extract_two_generic_args(&ty).unwrap();
-        let first_str = quote::quote! { #first }.to_string();
-        let second_str = quote::quote! { #second }.to_string();
-        assert_eq!(first_str, "i32");
-        assert_eq!(second_str, "String");
-    }
-
-    #[test]
-    fn extract_two_generic_args_single_param() {
-        let ty: syn::Type = parse_quote! { Vec<u8> };
-        assert!(extract_two_generic_args(&ty).is_none());
-    }
-
-    #[test]
-    fn extract_two_generic_args_no_params() {
-        let ty: syn::Type = parse_quote! { String };
-        assert!(extract_two_generic_args(&ty).is_none());
-    }
-
-    #[test]
     fn extract_rpc_types_from_observable() {
         let ty: syn::Type = parse_quote! { crate::Observable<i32, String> };
         let (ok_type, err_type) = extract_rpc_result_types(&ty).unwrap();
@@ -243,12 +157,30 @@ mod tests {
     }
 
     #[test]
-    fn extract_rpc_types_from_result_with_two_args() {
+    fn extract_rpc_types_from_a_bare_observable() {
+        let ty: syn::Type = parse_quote! { Observable<(), Error> };
+        let (ok_type, err_type) = extract_rpc_result_types(&ty).unwrap();
+        assert_eq!(quote::quote! { #ok_type }.to_string(), "()");
+        assert_eq!(quote::quote! { #err_type }.to_string(), "Error");
+    }
+
+    #[test]
+    fn extract_rpc_types_refuses_a_non_observable_type() {
         let ty: syn::Type = parse_quote! { Result<i32, String> };
-        let (first, second) = extract_rpc_result_types(&ty).unwrap();
-        let first_str = quote::quote! { #first }.to_string();
-        let second_str = quote::quote! { #second }.to_string();
-        assert_eq!(first_str, "i32");
-        assert_eq!(second_str, "String");
+        let error = match extract_rpc_result_types(&ty) {
+            Ok(_) => panic!("a non-Observable return type must be refused"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("expected `Observable<T, E>`"));
+    }
+
+    #[test]
+    fn extract_rpc_types_refuses_a_wrong_arity() {
+        let ty: syn::Type = parse_quote! { Observable<i32> };
+        let error = match extract_rpc_result_types(&ty) {
+            Ok(_) => panic!("an Observable with one parameter must be refused"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("expected `Observable<T, E>`"));
     }
 }

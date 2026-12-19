@@ -8,8 +8,8 @@
 
 use proc_macro2::TokenStream;
 use quote::quote;
-use syn::Ident;
 
+use super::ServiceGenContext;
 use crate::model::RpcMethod;
 
 /// Generates the proxy's `native_dispatcher` associated function.
@@ -19,13 +19,16 @@ use crate::model::RpcMethod;
 /// (`native_handler` or its `_untraced` twin); what varies per method is the
 /// decode closure and the call closure.
 pub fn gen_native_dispatcher(
-    proxy_name: &Ident,
-    trait_name: &Ident,
-    req_enum_name: &Ident,
+    context: &ServiceGenContext<'_>,
     methods: &[RpcMethod],
-    no_tracing: bool,
-    service_ref: &TokenStream,
 ) -> TokenStream {
+    let ServiceGenContext {
+        proxy_name,
+        trait_name,
+        service_ref,
+        no_tracing,
+        ..
+    } = *context;
     let handler = if no_tracing {
         quote! { ice_rpc::codegen::native_handler_untraced }
     } else {
@@ -39,9 +42,7 @@ pub fn gen_native_dispatcher(
 
     let registrations: Vec<TokenStream> = methods
         .iter()
-        .map(|method| {
-            gen_registration(proxy_name, req_enum_name, method, &handler, &oneway_handler)
-        })
+        .map(|method| gen_registration(context, method, &handler, &oneway_handler))
         .collect();
 
     quote! {
@@ -60,12 +61,16 @@ pub fn gen_native_dispatcher(
 
 /// One `ServiceDispatcher::method`/`oneway_method` registration.
 fn gen_registration(
-    proxy_name: &Ident,
-    req_enum_name: &Ident,
+    context: &ServiceGenContext<'_>,
     method: &RpcMethod,
     handler: &TokenStream,
     oneway_handler: &TokenStream,
 ) -> TokenStream {
+    let ServiceGenContext {
+        proxy_name,
+        req_enum_name,
+        ..
+    } = *context;
     let fn_name = &method.fn_name;
     let var_name = &method.var_name;
     let arg_names = &method.arg_names;

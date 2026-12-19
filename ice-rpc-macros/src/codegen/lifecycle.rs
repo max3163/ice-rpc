@@ -3,56 +3,27 @@
 
 use proc_macro2::TokenStream;
 use quote::quote;
-use syn::Ident;
 
-/// Generation parameters of the lifecycle code.
-pub struct LifecycleGenInput<'a> {
-    pub trait_name: &'a Ident,
-    pub proxy_name: &'a Ident,
-    pub mode_name: &'a Ident,
-    pub logical_name_lit: &'a str,
-    /// Interface version declared by `#[service(..., version = N)]`.
-    pub service_version: u16,
-    /// Channel the service is registered on (the `group` of `#[service]`), as
-    /// tokens: a literal or a path to a shared constant.
-    pub group: &'a TokenStream,
-    /// Expression of the initial slice length of the channel's publishers
-    /// (`#[service(max_slice_len = N)]`, or the runtime default).
-    pub max_slice_len: &'a TokenStream,
-    /// Expression of the channel's publisher loan limit
-    /// (`#[service(max_loaned_samples = N)]`, or the runtime default).
-    pub max_loaned_samples: &'a TokenStream,
-    /// Expression of the channel's allocation policy
-    /// (`#[service(allocation = "grow" | "fixed")]`, or the runtime default).
-    pub allocation_policy: &'a TokenStream,
-    /// Whether the `ProviderJson` branch belongs to the expansion (the
-    /// `json` block).
-    ///
-    /// The branch itself names no JSON symbol: `provide_json()` built the
-    /// dispatcher and stored it in the variant, so this arm only hands an opaque
-    /// value to the transport. That is what keeps the JSON host out of every
-    /// binary that never constructs that proxy.
-    pub json_provider: bool,
-}
+use super::ServiceGenContext;
+use super::channel::gen_channel_declaration;
 
 /// Generates the [`ServiceLifecycle`](ice_rpc), `ServiceInit` and
 /// `ServiceNamed` implementations for the proxy.
-pub fn gen_lifecycle(input: &LifecycleGenInput<'_>) -> TokenStream {
-    let LifecycleGenInput {
+pub fn gen_lifecycle(context: &ServiceGenContext<'_>) -> TokenStream {
+    let ServiceGenContext {
         trait_name,
         proxy_name,
         mode_name,
-        logical_name_lit,
+        logical_name,
         service_version,
         group,
-        max_slice_len,
-        max_loaned_samples,
-        allocation_policy,
         json_provider,
-    } = input;
+        ..
+    } = *context;
+    let channel_declaration = gen_channel_declaration(context);
 
     // Without the feature the variant does not exist: the arm cannot compile.
-    let json_provider_arm = if *json_provider {
+    let json_provider_arm = if json_provider {
         quote! {
             #mode_name::ProviderJson { dispatcher } => {
                 // Hands the built dispatcher over; names no JSON symbol.
@@ -60,36 +31,28 @@ pub fn gen_lifecycle(input: &LifecycleGenInput<'_>) -> TokenStream {
                 else {
                     ice_rpc::codegen::log::error!(
                         "[{}] the JSON dispatcher was already registered",
-                        #logical_name_lit
+                        #logical_name
                     );
                     return false;
                 };
                 // Registered on the channel, whose publishers are sized and
                 // configured from these declarations; the thread starts once
                 // every provider registered.
-                ice_rpc::codegen::declare_channel_max_slice_len(#group, #max_slice_len);
-                ice_rpc::codegen::declare_channel_max_loaned_samples(
-                    #group,
-                    #max_loaned_samples,
-                );
-                ice_rpc::codegen::declare_channel_allocation_policy(
-                    #group,
-                    #allocation_policy,
-                );
+                #channel_declaration
                 if let Err(e) = ice_rpc::codegen::register_native_service(
                     #group,
-                    #logical_name_lit,
+                    #logical_name,
                     *dispatcher,
                 ) {
                     ice_rpc::codegen::log::error!(
                         "[{}] channel registration failed: {e:?}",
-                        #logical_name_lit
+                        #logical_name
                     );
                     return false;
                 }
                 ice_rpc::codegen::log::info!(
                     "[{}] JSON provider registered on channel '{}'.",
-                    #logical_name_lit,
+                    #logical_name,
                     #group
                 );
                 true
@@ -101,7 +64,7 @@ pub fn gen_lifecycle(input: &LifecycleGenInput<'_>) -> TokenStream {
 
     // The JSON branch observes the opaque dispatcher: `Some` before `init()`,
     // `None` once it was handed to the transport.
-    let readiness_json_arm = if *json_provider {
+    let readiness_json_arm = if json_provider {
         quote! {
             #mode_name::ProviderJson { dispatcher } => {
                 ice_rpc::codegen::provider_readiness(dispatcher.is_none(), #group)
@@ -111,7 +74,7 @@ pub fn gen_lifecycle(input: &LifecycleGenInput<'_>) -> TokenStream {
         quote! {}
     };
     let consumer_readiness_call = quote! {
-        ice_rpc::codegen::consumer_readiness(#group, #logical_name_lit, #service_version)
+        ice_rpc::codegen::consumer_readiness(#group, #logical_name, #service_version)
     };
 
     quote! {
@@ -131,18 +94,10 @@ pub fn gen_lifecycle(input: &LifecycleGenInput<'_>) -> TokenStream {
 
                             // Registered: the thread starts in `initialize_all`.
                             let dispatcher = #proxy_name::native_dispatcher(local_impl.clone());
-                            ice_rpc::codegen::declare_channel_max_slice_len(#group, #max_slice_len);
-                            ice_rpc::codegen::declare_channel_max_loaned_samples(
-                                #group,
-                                #max_loaned_samples,
-                            );
-                            ice_rpc::codegen::declare_channel_allocation_policy(
-                                #group,
-                                #allocation_policy,
-                            );
+                            #channel_declaration
                             if let Err(e) = ice_rpc::codegen::register_native_service(
                                 #group,
-                                #logical_name_lit,
+                                #logical_name,
                                 dispatcher,
                             ) {
                                 ice_rpc::codegen::log::error!(
@@ -167,7 +122,7 @@ pub fn gen_lifecycle(input: &LifecycleGenInput<'_>) -> TokenStream {
         }
 
         impl ice_rpc::codegen::ServiceNamed for #proxy_name {
-            const SERVICE_NAME: &'static str = #logical_name_lit;
+            const SERVICE_NAME: &'static str = #logical_name;
         }
 
         #[ice_rpc::codegen::async_trait::async_trait]

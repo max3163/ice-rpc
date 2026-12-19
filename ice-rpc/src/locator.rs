@@ -7,7 +7,8 @@
 use std::any::Any;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use async_lock::RwLock;
 
@@ -15,6 +16,9 @@ use crate::global::Global;
 #[cfg(feature = "json")]
 use crate::json::{
     JsonCallError, JsonEventSink, JsonFallback, JsonInvoker, JsonMethodInfo, JsonResult,
+};
+use crate::readiness::{
+    READINESS_BACKOFF_MAX, READINESS_BACKOFF_START, ReadinessError, ServiceReadiness, ServiceState,
 };
 use crate::service_traits::{ServiceConsumer, ServiceInit, ServiceLifecycle, ServiceNamed};
 #[cfg(feature = "json")]
@@ -26,6 +30,12 @@ struct ServiceEntry {
     instance: Arc<dyn Any + Send + Sync>,
     lifecycle: Arc<dyn ServiceLifecycle>,
     init: Arc<dyn ServiceInit>,
+    /// State recorded by [`ServiceLocator::initialize_all`]: `Registered`
+    /// until `init()` succeeds, then `Ready`, or `Failed` when it fails.
+    ///
+    /// An `Arc` so the initialization pass can update it from its snapshot
+    /// without holding the registry's lock.
+    state: Arc<AtomicU8>,
 }
 
 /// Central registry of the application services (Service Locator pattern).
@@ -409,6 +419,9 @@ impl ServiceLocator {
     /// # Returns
     /// - `true` when an entry under the same name was replaced;
     /// - `false` when the name was new and the entry was added.
+    ///
+    /// A registration (or a re-registration) resets the service's
+    /// [`ServiceState`] to `Registered`.
     pub async fn register<T>(&self, service: Arc<T>) -> bool
     where
         T: ServiceLifecycle + ServiceNamed + ServiceInit + Any + Send + Sync + 'static,
@@ -417,6 +430,7 @@ impl ServiceLocator {
         let instance = service.clone() as Arc<dyn Any + Send + Sync>;
         let init = service.clone() as Arc<dyn ServiceInit>;
         let lifecycle = service as Arc<dyn ServiceLifecycle>;
+        let state = Arc::new(AtomicU8::new(ServiceState::Registered.to_u8()));
         let mut entries = self.entries.write().await;
         let replaced = entries
             .insert(
@@ -425,6 +439,7 @@ impl ServiceLocator {
                     instance,
                     lifecycle,
                     init,
+                    state,
                 },
             )
             .is_some();
@@ -450,30 +465,206 @@ impl ServiceLocator {
     /// first failure is returned as `Err` and the remaining services are **not**
     /// initialized. There is no automatic retry.
     pub async fn initialize_all(&self) -> Result<(), String> {
-        let snapshot: Vec<(&'static str, Arc<dyn ServiceLifecycle>, Vec<&'static str>)> = {
+        /// One service captured for the initialization pass, so the pass never
+        /// holds the registry lock while `init()` runs.
+        struct InitSnapshot {
+            name: &'static str,
+            lifecycle: Arc<dyn ServiceLifecycle>,
+            dependencies: Vec<&'static str>,
+            state: Arc<AtomicU8>,
+        }
+
+        let snapshot: Vec<InitSnapshot> = {
             let entries = self.entries.read().await;
             entries
                 .iter()
-                .map(|(name, entry)| (*name, entry.lifecycle.clone(), entry.init.dependencies()))
+                .map(|(name, entry)| InitSnapshot {
+                    name,
+                    lifecycle: entry.lifecycle.clone(),
+                    dependencies: entry.init.dependencies(),
+                    state: Arc::clone(&entry.state),
+                })
                 .collect()
         };
 
-        let names: Vec<&'static str> = snapshot.iter().map(|(name, _, _)| *name).collect();
-        let deps: Vec<Vec<&'static str>> =
-            snapshot.iter().map(|(_, _, deps)| deps.clone()).collect();
+        let names: Vec<&'static str> = snapshot.iter().map(|entry| entry.name).collect();
+        let deps: Vec<Vec<&'static str>> = snapshot
+            .iter()
+            .map(|entry| entry.dependencies.clone())
+            .collect();
 
         for i in topological_order(&names, &deps) {
-            let (name, lifecycle, _) = &snapshot[i];
-            if !lifecycle.init().await {
+            let entry = &snapshot[i];
+            if !entry.lifecycle.init().await {
+                entry
+                    .state
+                    .store(ServiceState::Failed.to_u8(), Ordering::Release);
+                let name = entry.name;
                 log::error!("[ServiceLocator] service '{name}' failed to initialize");
                 return Err(format!("service '{name}' failed to initialize"));
             }
+            entry
+                .state
+                .store(ServiceState::Ready.to_u8(), Ordering::Release);
         }
 
         // Every provider has registered its channel: start the channel threads.
         crate::transport::start_registered_channels();
         Ok(())
     }
+
+    /// Returns the state recorded for `service_name` in this process, or
+    /// [`ServiceState::Unregistered`] when the name is not registered locally.
+    ///
+    /// [`initialize_all`](Self::initialize_all) moves a service from
+    /// `Registered` to `Ready` (or `Failed`). The channel observation is folded
+    /// in by the proxy probe — see [`ServiceReadiness::readiness`].
+    pub async fn state_of(&self, service_name: &str) -> ServiceState {
+        let entries = self.entries.read().await;
+        entries
+            .get(service_name)
+            .map(|entry| ServiceState::from_u8(entry.state.load(Ordering::Acquire)))
+            .unwrap_or(ServiceState::Unregistered)
+    }
+
+    /// Synchronous twin of [`Self::state_of`], used by the blocking wait.
+    fn state_of_blocking(&self, service_name: &str) -> ServiceState {
+        let entries = self.entries.read_blocking();
+        entries
+            .get(service_name)
+            .map(|entry| ServiceState::from_u8(entry.state.load(Ordering::Acquire)))
+            .unwrap_or(ServiceState::Unregistered)
+    }
+
+    /// Waits until the service is ready, up to `timeout`.
+    ///
+    /// A service is ready when its probe answers [`ServiceState::Ready`] — see
+    /// [`ServiceReadiness`]. The proxy is resolved through [`get`](Self::get),
+    /// so the wait also covers a service linked into this binary but served by
+    /// another process: the probe then observes the channel, not the remote
+    /// process's internals.
+    ///
+    /// The probe runs with a bounded exponential backoff (10 ms, doubling,
+    /// capped at 100 ms); a zero `timeout` therefore performs exactly one probe.
+    /// A local `init()` failure is reported immediately as
+    /// [`ReadinessError::Failed`], without waiting for the deadline.
+    ///
+    /// # Errors
+    ///
+    /// - [`ReadinessError::UnknownService`]: no view of `T` is linked here;
+    /// - [`ReadinessError::Failed`]: the local initialization failed;
+    /// - [`ReadinessError::Timeout`]: the deadline elapsed, carrying the last
+    ///   observed state;
+    /// - [`ReadinessError::Probe`]: the channel exists but cannot be opened.
+    pub async fn wait_until_ready<T>(
+        &self,
+        timeout: Duration,
+    ) -> Result<ServiceState, ReadinessError>
+    where
+        T: ServiceConsumer + ServiceReadiness,
+    {
+        let service = T::SERVICE_NAME;
+        let proxy = self
+            .get::<T>()
+            .await
+            .ok_or(ReadinessError::UnknownService(service))?;
+
+        let start = Instant::now();
+        let mut backoff = READINESS_BACKOFF_START;
+
+        loop {
+            if matches!(self.state_of(service).await, ServiceState::Failed) {
+                return Err(ReadinessError::Failed {
+                    service,
+                    reason: "init() returned false".to_string(),
+                });
+            }
+
+            let state = proxy.readiness().await.map_err(ReadinessError::Probe)?;
+            if state.is_ready() {
+                return Ok(state);
+            }
+
+            let elapsed = start.elapsed();
+            if elapsed >= timeout {
+                return Err(ReadinessError::Timeout {
+                    service,
+                    last: state,
+                });
+            }
+
+            let step = backoff.min(timeout - elapsed);
+            readiness_sleep(step).await;
+            backoff = backoff.saturating_mul(2).min(READINESS_BACKOFF_MAX);
+        }
+    }
+
+    /// Synchronous twin of [`Self::wait_until_ready`], for a consumer that runs
+    /// no async runtime.
+    ///
+    /// Sleeps the calling thread between probes instead of awaiting a timer, so
+    /// it needs no runtime under any mode. Call it from a synchronous entry
+    /// point, not from inside an async task.
+    pub fn wait_until_ready_blocking<T>(
+        &self,
+        timeout: Duration,
+    ) -> Result<ServiceState, ReadinessError>
+    where
+        T: ServiceConsumer + ServiceReadiness,
+    {
+        let service = T::SERVICE_NAME;
+        let proxy = self
+            .get_blocking::<T>()
+            .ok_or(ReadinessError::UnknownService(service))?;
+
+        let start = Instant::now();
+        let mut backoff = READINESS_BACKOFF_START;
+
+        loop {
+            if matches!(self.state_of_blocking(service), ServiceState::Failed) {
+                return Err(ReadinessError::Failed {
+                    service,
+                    reason: "init() returned false".to_string(),
+                });
+            }
+
+            let state = crate::rt::block_on(proxy.readiness()).map_err(ReadinessError::Probe)?;
+            if state.is_ready() {
+                return Ok(state);
+            }
+
+            let elapsed = start.elapsed();
+            if elapsed >= timeout {
+                return Err(ReadinessError::Timeout {
+                    service,
+                    last: state,
+                });
+            }
+
+            let step = backoff.min(timeout - elapsed);
+            std::thread::sleep(step);
+            backoff = backoff.saturating_mul(2).min(READINESS_BACKOFF_MAX);
+        }
+    }
+}
+
+/// Sleeps between two readiness probes.
+///
+/// Uses the execution facade's timer when the build has one. Under `rt-none`
+/// there is no timer and the caller is a blocking entry point driven by
+/// `block_on`, so a plain thread sleep is the right wait.
+#[cfg(any(feature = "tokio", feature = "smol", feature = "rt-async"))]
+async fn readiness_sleep(duration: Duration) {
+    crate::rt::sleep(duration).await;
+}
+
+#[cfg(all(
+    not(feature = "tokio"),
+    not(feature = "smol"),
+    not(feature = "rt-async")
+))]
+async fn readiness_sleep(duration: Duration) {
+    std::thread::sleep(duration);
 }
 
 /// Returns the initialization indices in dependency order (Kahn's algorithm).
@@ -616,6 +807,70 @@ mod tests {
     impl ServiceConsumer for NamesakeConsumer {
         fn consume_proxy() -> Arc<Self> {
             Arc::new(NamesakeConsumer)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ServiceReadiness for NamesakeConsumer {
+        async fn readiness(&self) -> Result<ServiceState, crate::RpcError> {
+            Ok(ServiceState::Unregistered)
+        }
+    }
+
+    /// Readiness mock: the test chooses what the probe answers and whether the
+    /// initialization succeeds.
+    struct ReadyMock {
+        state: Mutex<ServiceState>,
+        init_ok: bool,
+    }
+
+    impl ReadyMock {
+        fn new(state: ServiceState) -> Arc<Self> {
+            Arc::new(Self {
+                state: Mutex::new(state),
+                init_ok: true,
+            })
+        }
+
+        fn failing() -> Arc<Self> {
+            Arc::new(Self {
+                state: Mutex::new(ServiceState::Registered),
+                init_ok: false,
+            })
+        }
+    }
+
+    impl ServiceNamed for ReadyMock {
+        const SERVICE_NAME: &'static str = "LocatorReady";
+    }
+
+    #[async_trait::async_trait]
+    impl ServiceInit for ReadyMock {
+        async fn on_init(&self) -> bool {
+            self.init_ok
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ServiceLifecycle for ReadyMock {
+        async fn init(&self) -> bool {
+            self.init_ok
+        }
+    }
+
+    impl ServiceConsumer for ReadyMock {
+        fn consume_proxy() -> Arc<Self> {
+            Arc::new(Self {
+                state: Mutex::new(ServiceState::Registered),
+                init_ok: true,
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ServiceReadiness for ReadyMock {
+        async fn readiness(&self) -> Result<ServiceState, crate::RpcError> {
+            Ok(*self.state.lock().unwrap_or_else(|e| e.into_inner()))
         }
     }
 
@@ -846,5 +1101,149 @@ mod tests {
         assert!(Arc::ptr_eq(&first, &second), "the cached proxy is reused");
         assert_eq!(first.service_name(), "LocatorConfig");
         assert!(!locator.service_names().contains(&"LocatorConfig"));
+    }
+
+    // ── Readiness ─────────────────────────────────────────────────────
+
+    #[test]
+    fn state_of_tracks_the_initialization_pass() {
+        let _guard = locator_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let locator = ServiceLocator::new_for_test();
+
+        assert_eq!(
+            pollster::block_on(locator.state_of("LocatorReady")),
+            ServiceState::Unregistered,
+            "an unknown name has no recorded state"
+        );
+
+        pollster::block_on(locator.register(ReadyMock::new(ServiceState::Unregistered)));
+        assert_eq!(
+            pollster::block_on(locator.state_of("LocatorReady")),
+            ServiceState::Registered,
+            "registration records the entry"
+        );
+
+        pollster::block_on(locator.initialize_all()).expect("the service initializes");
+        assert_eq!(
+            pollster::block_on(locator.state_of("LocatorReady")),
+            ServiceState::Ready,
+            "a successful init() moves the state to Ready"
+        );
+
+        pollster::block_on(locator.register(ReadyMock::failing()));
+        let error = pollster::block_on(locator.initialize_all()).expect_err("the pass fails");
+        assert!(error.contains("LocatorReady"), "{error}");
+        assert_eq!(
+            pollster::block_on(locator.state_of("LocatorReady")),
+            ServiceState::Failed,
+            "a failed init() moves the state to Failed"
+        );
+    }
+
+    #[test]
+    fn wait_until_ready_returns_the_probe_state_when_ready() {
+        let locator = ServiceLocator::new_for_test();
+        let mock = ReadyMock::new(ServiceState::Ready);
+        pollster::block_on(locator.register(mock));
+
+        let state =
+            pollster::block_on(locator.wait_until_ready::<ReadyMock>(Duration::from_millis(50)))
+                .expect("the probe already reports a ready state");
+        assert_eq!(state, ServiceState::Ready);
+    }
+
+    #[test]
+    fn wait_until_ready_times_out_with_the_last_state() {
+        let locator = ServiceLocator::new_for_test();
+        let mock = ReadyMock::new(ServiceState::Unregistered);
+        pollster::block_on(locator.register(mock));
+
+        let error =
+            pollster::block_on(locator.wait_until_ready::<ReadyMock>(Duration::from_millis(20)))
+                .expect_err("nothing makes the mock ready");
+        assert!(
+            matches!(
+                error,
+                ReadinessError::Timeout {
+                    service: "LocatorReady",
+                    last: ServiceState::Unregistered
+                }
+            ),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn a_zero_timeout_probes_once_and_times_out() {
+        let locator = ServiceLocator::new_for_test();
+        let mock = ReadyMock::new(ServiceState::Registered);
+        pollster::block_on(locator.register(mock));
+
+        let error = pollster::block_on(locator.wait_until_ready::<ReadyMock>(Duration::ZERO))
+            .expect_err("a zero timeout never waits");
+        assert!(
+            matches!(
+                error,
+                ReadinessError::Timeout {
+                    last: ServiceState::Registered,
+                    ..
+                }
+            ),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn wait_until_ready_fails_fast_on_a_failed_init() {
+        let _guard = locator_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let locator = ServiceLocator::new_for_test();
+        pollster::block_on(locator.register(ReadyMock::failing()));
+        pollster::block_on(locator.initialize_all()).expect_err("the pass fails");
+
+        let start = Instant::now();
+        let error =
+            pollster::block_on(locator.wait_until_ready::<ReadyMock>(Duration::from_secs(30)))
+                .expect_err("a failed init is deterministic");
+        assert!(
+            matches!(
+                error,
+                ReadinessError::Failed {
+                    service: "LocatorReady",
+                    ..
+                }
+            ),
+            "unexpected error: {error}"
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "a failed init must not wait for the deadline"
+        );
+    }
+
+    #[test]
+    fn wait_until_ready_reports_an_unknown_service() {
+        let locator = ServiceLocator::new_for_test();
+        pollster::block_on(locator.register(Arc::new(NamesakeProvider(MockState::default()))));
+
+        let error = pollster::block_on(
+            locator.wait_until_ready::<NamesakeConsumer>(Duration::from_millis(10)),
+        )
+        .expect_err("the registered name belongs to another type");
+        assert!(
+            matches!(error, ReadinessError::UnknownService("LocatorNamesake")),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn wait_until_ready_blocking_returns_the_probe_state() {
+        let locator = ServiceLocator::new_for_test();
+        let mock = ReadyMock::new(ServiceState::Ready);
+        pollster::block_on(locator.register(mock));
+
+        let state = locator
+            .wait_until_ready_blocking::<ReadyMock>(Duration::from_millis(50))
+            .expect("the probe already reports a ready state");
+        assert_eq!(state, ServiceState::Ready);
     }
 }

@@ -124,12 +124,18 @@ pub trait ServiceInit: Send + Sync + 'static {
     /// `no subscriber connected`.
     ///
     /// To require an external dependency at startup, implement the check inside
-    /// [`on_init`](ServiceInit::on_init) yourself (a typed `ping` with a bounded
-    /// retry), or ask the generated
-    /// `{Service}Proxy::is_provider_connected()` — a synchronous, read-only
-    /// probe that reports whether a provider currently serves the dependency's
-    /// channel, without sending any request. Return `false` when it is not
-    /// reachable.
+    /// [`on_init`](ServiceInit::on_init) yourself, for instance with
+    /// [`ServiceLocator::wait_until_ready`](crate::ServiceLocator::wait_until_ready)
+    /// (a bounded wait whose backoff and deadline belong to the locator), or ask
+    /// the generated `{Service}Proxy::is_provider_connected()` — a synchronous,
+    /// read-only probe that reports whether a provider currently serves the
+    /// dependency's channel, without sending any request. Return `false` when it
+    /// is not reachable.
+    ///
+    /// Waiting on an external dependency inside `on_init` is **opt-in**: it
+    /// makes this process's startup depend on the other process being up, so a
+    /// mutual wait between two processes deadlocks until the deadline. Keep the
+    /// timeout bounded.
     fn dependencies(&self) -> Vec<&'static str> {
         vec![]
     }

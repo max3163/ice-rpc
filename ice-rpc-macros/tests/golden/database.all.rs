@@ -679,6 +679,22 @@ impl ice_rpc::codegen::ServiceNamed for DatabaseApiProxy {
 }
 #[allow(missing_docs)]
 #[ice_rpc::codegen::async_trait::async_trait]
+impl ice_rpc::ServiceReadiness for DatabaseApiProxy {
+    async fn readiness(&self) -> Result<ice_rpc::ServiceState, ice_rpc::RpcError> {
+        let mode = self.mode.read().await;
+        match &*mode {
+            DatabaseApiMode::Provider { server_started, .. } => {
+                ice_rpc::codegen::provider_readiness(*server_started, "db")
+            }
+            DatabaseApiMode::Consumer => ice_rpc::codegen::consumer_readiness("db"),
+            DatabaseApiMode::ProviderJson { dispatcher } => {
+                ice_rpc::codegen::provider_readiness(dispatcher.is_none(), "db")
+            }
+        }
+    }
+}
+#[allow(missing_docs)]
+#[ice_rpc::codegen::async_trait::async_trait]
 impl ice_rpc::ServiceInit for DatabaseApiProxy {
     async fn on_init(&self) -> bool {
         ice_rpc::codegen::ServiceLifecycle::init(self).await

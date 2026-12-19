@@ -477,6 +477,29 @@ meant for a readiness probe, not as a hot-path check. Cost: **40 ns** once the
 channel's ports are cached, **~131 µs** (release) on the first probe of a channel
 it never consumed — make one call first and the cheap path takes over.
 
+## Readiness
+
+`ServiceState` and the `ServiceReadiness` probe generated on every proxy give a
+typed answer without waiting:
+
+| State | Meaning |
+|---|---|
+| `Unregistered` | nothing known locally, no provider on the channel |
+| `Registered` | registered locally, not serving yet |
+| `Ready` | initialized and a provider is visible on the channel |
+| `Failed` | `init()` returned `false` |
+
+- `{Proxy}::readiness().await` is the instantaneous probe;
+- `locator().state_of("Name").await` returns what the locator recorded
+  (`Registered`, `Ready` or `Failed`);
+- `locator().wait_until_ready::<ConfigServiceProxy>(Duration::from_secs(5)).await`
+  is an opt-in bounded wait for a dependency served by another process (or the
+  `wait_until_ready_blocking` twin for a synchronous entry point). It fails fast
+  when the local `init()` failed.
+
+`initialize_all` keeps its semantics: no implicit wait, deterministic failure,
+topological order for local dependencies.
+
 ## One-way methods
 
 A method declared **without a return type** is a notification: one sample

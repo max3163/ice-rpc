@@ -96,6 +96,18 @@ pub fn gen_lifecycle(input: &LifecycleGenInput<'_>) -> TokenStream {
         quote! {}
     };
 
+    // The JSON branch observes the opaque dispatcher: `Some` before `init()`,
+    // `None` once it was handed to the transport.
+    let readiness_json_arm = if *json_provider {
+        quote! {
+            #mode_name::ProviderJson { dispatcher } => {
+                ice_rpc::codegen::provider_readiness(dispatcher.is_none(), #group)
+            },
+        }
+    } else {
+        quote! {}
+    };
+
     quote! {
         #[ice_rpc::codegen::async_trait::async_trait]
         impl ice_rpc::codegen::ServiceLifecycle for #proxy_name {
@@ -150,6 +162,20 @@ pub fn gen_lifecycle(input: &LifecycleGenInput<'_>) -> TokenStream {
 
         impl ice_rpc::codegen::ServiceNamed for #proxy_name {
             const SERVICE_NAME: &'static str = #logical_name_lit;
+        }
+
+        #[ice_rpc::codegen::async_trait::async_trait]
+        impl ice_rpc::ServiceReadiness for #proxy_name {
+            async fn readiness(&self) -> Result<ice_rpc::ServiceState, ice_rpc::RpcError> {
+                let mode = self.mode.read().await;
+                match &*mode {
+                    #mode_name::Provider { server_started, .. } => {
+                        ice_rpc::codegen::provider_readiness(*server_started, #group)
+                    }
+                    #mode_name::Consumer => ice_rpc::codegen::consumer_readiness(#group),
+                    #readiness_json_arm
+                }
+            }
         }
 
         #[ice_rpc::codegen::async_trait::async_trait]

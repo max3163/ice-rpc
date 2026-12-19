@@ -27,6 +27,13 @@ pub use crate::types::{collect_values, first_event};
 // `ServiceInit` stays public: it is the only one a developer implements.
 pub use crate::service_traits::{ServiceConsumer, ServiceLifecycle, ServiceNamed};
 
+// ── Readiness ───────────────────────────────────────────────────────
+// The probe the macro generates on each proxy, the state it answers, and the
+// helpers the one-line arms delegate to.
+pub use crate::readiness::{
+    ReadinessError, ServiceReadiness, ServiceState, consumer_readiness, provider_readiness,
+};
+
 // ── The JSON contract, both sides ────────────────────────────────────
 // One view per service: the macro implements the caller side and calls the host
 // side, registered once with `set_json_dispatcher`. Gated by `json`.

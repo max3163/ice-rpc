@@ -294,3 +294,24 @@ fn test_name_attribute_renames_the_json_surface() {
     let _ = &proxy;
     let _ = RenamedImpl;
 }
+
+// Test 14: the readiness probe generated on every proxy
+
+/// The generated probe observes the channel without waiting: a consumer proxy
+/// answers `Unregistered` when no provider serves its channel, and a provider
+/// proxy answers `Registered` before its `init()` ran.
+#[test]
+fn test_proxy_reports_readiness() {
+    use ice_rpc::{ServiceReadiness, ServiceState};
+
+    fn _assert_readiness<T: ServiceReadiness>(_t: &T) {}
+
+    let consumer = AllParamsServiceProxy::consume();
+    _assert_readiness(&*consumer);
+    let state = ice_rpc::rt::block_on(consumer.readiness()).expect("the probe answers");
+    assert_eq!(state, ServiceState::Unregistered);
+
+    let provider = CalculatorProxy::provide(CalcImpl);
+    let state = ice_rpc::rt::block_on(provider.readiness()).expect("the probe answers");
+    assert_eq!(state, ServiceState::Registered);
+}

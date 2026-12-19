@@ -38,6 +38,14 @@ struct ServiceEntry {
     state: Arc<AtomicU8>,
 }
 
+/// The resolved view, method and arguments of one JSON call.
+#[cfg(feature = "json")]
+struct JsonTarget {
+    view: Arc<dyn JsonInvoker>,
+    method: String,
+    args: Value,
+}
+
 /// Central registry of the application services (Service Locator pattern).
 pub struct ServiceLocator {
     /// Services explicitly registered via [`register`](Self::register)
@@ -65,29 +73,8 @@ pub struct ServiceLocator {
 }
 
 impl ServiceLocator {
-    /// Returns the unique global instance of the [`ServiceLocator`] (singleton).
-    pub fn global() -> &'static Self {
-        static INSTANCE: Global<ServiceLocator> = Global::new();
-        INSTANCE.get_or_init(|| Self {
-            entries: RwLock::new(HashMap::new()),
-            count: AtomicUsize::new(0),
-            lazy_cache: RwLock::new(HashMap::new()),
-            #[cfg(feature = "json")]
-            json_cache: RwLock::new(HashMap::new()),
-            #[cfg(feature = "json")]
-            json_fallback: RwLock::new(None),
-            shutdown_registry: crate::shutdown::ShutdownRegistry::new(),
-        })
-    }
-
-    /// Builds a **fresh, empty** registry, independent of the process-wide
-    /// singleton.
-    ///
-    /// Test-only: it lets a test assert absolute counts and identities without
-    /// observing what another test registered. Production code always goes
-    /// through [`global`](Self::global).
-    #[cfg(test)]
-    pub(crate) fn new_for_test() -> Self {
+    /// Builds an empty registry.
+    fn empty() -> Self {
         Self {
             entries: RwLock::new(HashMap::new()),
             count: AtomicUsize::new(0),
@@ -98,6 +85,23 @@ impl ServiceLocator {
             json_fallback: RwLock::new(None),
             shutdown_registry: crate::shutdown::ShutdownRegistry::new(),
         }
+    }
+
+    /// Returns the unique global instance of the [`ServiceLocator`] (singleton).
+    pub fn global() -> &'static Self {
+        static INSTANCE: Global<ServiceLocator> = Global::new();
+        INSTANCE.get_or_init(Self::empty)
+    }
+
+    /// Builds a **fresh, empty** registry, independent of the process-wide
+    /// singleton.
+    ///
+    /// Test-only: it lets a test assert absolute counts and identities without
+    /// observing what another test registered. Production code always goes
+    /// through [`global`](Self::global).
+    #[cfg(test)]
+    pub(crate) fn new_for_test() -> Self {
+        Self::empty()
     }
 
     /// Returns the number of currently registered services.
@@ -184,41 +188,15 @@ impl ServiceLocator {
 
     /// Retrieves a proxy by its **type**, **blocking the current thread**.
     ///
-    /// Synchronous twin of [`get`](Self::get): the same two fast paths (registered
+    /// Synchronous twin of [`get`](Self::get): it drives the same lookup to
+    /// completion on the calling thread, with the same two fast paths (registered
     /// provider, then lazy cache) and the same lazy build through
-    /// [`ServiceConsumer::consume_proxy`], with
-    /// [`async_lock::RwLock::read_blocking`] / `write_blocking` in place of the
-    /// awaited guards.
+    /// [`ServiceConsumer::consume_proxy`].
     ///
-    /// Blocks on the locator's lock, so call it from a synchronous entry point (a
+    /// Blocks the calling thread, so call it from a synchronous entry point (a
     /// `fn main` with no runtime) rather than from inside an async task.
     pub fn get_blocking<T: ServiceConsumer>(&self) -> Option<Arc<T>> {
-        let name = T::SERVICE_NAME;
-
-        // Fast-path 1: already registered as a Provider.
-        {
-            let entries = self.entries.read_blocking();
-            if let Some(entry) = entries.get(name) {
-                return entry.instance.clone().downcast::<T>().ok();
-            }
-        }
-
-        // Fast-path 2: already in the lazy cache.
-        {
-            let cache = self.lazy_cache.read_blocking();
-            if let Some(instance) = cache.get(name) {
-                return instance.clone().downcast::<T>().ok();
-            }
-        }
-
-        // Slow-path: instantiate the Consumer proxy and cache it.
-        let proxy: Arc<T> = T::consume_proxy();
-        self.lazy_cache
-            .write_blocking()
-            .entry(name)
-            .or_insert_with(|| proxy.clone() as Arc<dyn Any + Send + Sync>);
-
-        Some(proxy)
+        crate::rt::block_on(self.get::<T>())
     }
 
     /// Returns the JSON view of `service_name`, resolving it by **name**.
@@ -251,21 +229,11 @@ impl ServiceLocator {
 
     /// Synchronous twin of [`Self::json_view`].
     ///
-    /// Blocks on the locator's lock, so call it from a synchronous entry point
-    /// rather than from inside an async task.
+    /// Drives the same lookup on the calling thread; call it from a synchronous
+    /// entry point rather than from inside an async task.
     #[cfg(feature = "json")]
     pub fn json_view_blocking(&self, service_name: &str) -> Option<Arc<dyn JsonInvoker>> {
-        if let Some(view) = self.json_cache.read_blocking().get(service_name) {
-            return Some(view.clone());
-        }
-
-        let registration = crate::json::linked_json_view(service_name)?;
-        let view = (registration.factory)();
-        self.json_cache
-            .write_blocking()
-            .entry(registration.service_name)
-            .or_insert_with(|| view.clone());
-        Some(view)
+        crate::rt::block_on(self.json_view(service_name))
     }
 
     /// Caches the JSON view of a provider registered in this process.
@@ -323,6 +291,50 @@ impl ServiceLocator {
         *self.json_fallback.read().await
     }
 
+    /// Resolves the JSON view, method and arguments that answer one call.
+    ///
+    /// A linked `(service, method)` uses the generated view directly. Otherwise
+    /// a configured [`JsonFallback`] receives the raw envelope; a fallback whose
+    /// service or method is not linked is reported as a transport failure.
+    /// Returns `None` when the call cannot be routed at all.
+    #[cfg(feature = "json")]
+    async fn resolve_json_target(
+        &self,
+        service_name: &str,
+        method: &str,
+        args: Value,
+    ) -> Option<Result<JsonTarget, JsonCallError>> {
+        if crate::json::linked_json_method(service_name, method).is_some() {
+            let view = self.json_view(service_name).await?;
+            return Some(Ok(JsonTarget {
+                view,
+                method: method.to_owned(),
+                args,
+            }));
+        }
+
+        let fallback = self.json_fallback().await?;
+        let Some(view) = self.json_view(fallback.service()).await else {
+            return Some(Err(JsonCallError::Transport(format!(
+                "the JSON fallback service '{}' is not linked",
+                fallback.service()
+            ))));
+        };
+        if crate::json::linked_json_method(fallback.service(), fallback.method()).is_none() {
+            return Some(Err(JsonCallError::Transport(format!(
+                "the JSON fallback service '{}' does not expose method '{}'",
+                fallback.service(),
+                fallback.method()
+            ))));
+        }
+        let envelope = JsonFallback::envelope(service_name, method, args);
+        Some(Ok(JsonTarget {
+            view,
+            method: fallback.method().to_owned(),
+            args: Value::String(envelope),
+        }))
+    }
+
     /// Invokes one JSON method by name, falling back when it cannot be routed.
     ///
     /// The regular path builds the linked view and calls
@@ -342,27 +354,12 @@ impl ServiceLocator {
         method: &str,
         args: Value,
     ) -> Option<JsonResult> {
-        if crate::json::linked_json_method(service_name, method).is_some() {
-            let view = self.json_view(service_name).await?;
-            return crate::json::first_json(view.as_ref(), method, args).await;
+        match self.resolve_json_target(service_name, method, args).await? {
+            Ok(target) => {
+                crate::json::first_json(target.view.as_ref(), &target.method, target.args).await
+            }
+            Err(error) => Some(Err(error)),
         }
-
-        let fallback = self.json_fallback().await?;
-        let Some(view) = self.json_view(fallback.service()).await else {
-            return Some(Err(JsonCallError::Transport(format!(
-                "the JSON fallback service '{}' is not linked",
-                fallback.service()
-            ))));
-        };
-        if crate::json::linked_json_method(fallback.service(), fallback.method()).is_none() {
-            return Some(Err(JsonCallError::Transport(format!(
-                "the JSON fallback service '{}' does not expose method '{}'",
-                fallback.service(),
-                fallback.method()
-            ))));
-        }
-        let envelope = JsonFallback::envelope(service_name, method, args);
-        crate::json::first_json(view.as_ref(), fallback.method(), Value::String(envelope)).await
     }
 
     /// Streams one JSON call by name, with the same fallback policy as
@@ -379,33 +376,16 @@ impl ServiceLocator {
         args: Value,
         sink: JsonEventSink,
     ) -> Option<()> {
-        if crate::json::linked_json_method(service_name, method).is_some() {
-            let view = self.json_view(service_name).await?;
-            return view.invoke_json_stream(method, args, sink).await;
-        }
-
-        let fallback = self.json_fallback().await?;
-        let Some(view) = self.json_view(fallback.service()).await else {
-            let _ = sink
-                .fail(JsonCallError::Transport(format!(
-                    "the JSON fallback service '{}' is not linked",
-                    fallback.service()
-                )))
-                .await;
-            return Some(());
+        let target = match self.resolve_json_target(service_name, method, args).await? {
+            Ok(target) => target,
+            Err(error) => {
+                let _ = sink.fail(error).await;
+                return Some(());
+            }
         };
-        if crate::json::linked_json_method(fallback.service(), fallback.method()).is_none() {
-            let _ = sink
-                .fail(JsonCallError::Transport(format!(
-                    "the JSON fallback service '{}' does not expose method '{}'",
-                    fallback.service(),
-                    fallback.method()
-                )))
-                .await;
-            return Some(());
-        }
-        let envelope = JsonFallback::envelope(service_name, method, args);
-        view.invoke_json_stream(fallback.method(), Value::String(envelope), sink)
+        target
+            .view
+            .invoke_json_stream(&target.method, target.args, sink)
             .await
     }
 
@@ -522,15 +502,14 @@ impl ServiceLocator {
     /// in by the proxy probe — see [`ServiceReadiness::readiness`].
     pub async fn state_of(&self, service_name: &str) -> ServiceState {
         let entries = self.entries.read().await;
-        entries
-            .get(service_name)
-            .map(|entry| ServiceState::from_u8(entry.state.load(Ordering::Acquire)))
-            .unwrap_or(ServiceState::Unregistered)
+        Self::state_from_entries(&entries, service_name)
     }
 
-    /// Synchronous twin of [`Self::state_of`], used by the blocking wait.
-    fn state_of_blocking(&self, service_name: &str) -> ServiceState {
-        let entries = self.entries.read_blocking();
+    /// Reads a service's recorded state from an entries map.
+    fn state_from_entries(
+        entries: &HashMap<&'static str, ServiceEntry>,
+        service_name: &str,
+    ) -> ServiceState {
         entries
             .get(service_name)
             .map(|entry| ServiceState::from_u8(entry.state.load(Ordering::Acquire)))
@@ -580,28 +559,20 @@ impl ServiceLocator {
 
         loop {
             if matches!(self.state_of(service).await, ServiceState::Failed) {
-                return Err(ReadinessError::Failed {
-                    service,
-                    reason: "init() returned false".to_string(),
-                });
+                return Err(failed_initialization(service));
             }
 
             let state = proxy.readiness().await.map_err(ReadinessError::Probe)?;
-            if state.is_ready() {
-                return Ok(state);
+            match readiness_action(service, timeout, start, backoff, state) {
+                ReadinessAction::Done(result) => return result,
+                ReadinessAction::Retry {
+                    step,
+                    backoff: next,
+                } => {
+                    readiness_sleep(step).await;
+                    backoff = next;
+                }
             }
-
-            let elapsed = start.elapsed();
-            if elapsed >= timeout {
-                return Err(ReadinessError::Timeout {
-                    service,
-                    last: state,
-                });
-            }
-
-            let step = backoff.min(timeout - elapsed);
-            readiness_sleep(step).await;
-            backoff = backoff.saturating_mul(2).min(READINESS_BACKOFF_MAX);
         }
     }
 
@@ -627,30 +598,68 @@ impl ServiceLocator {
         let mut backoff = READINESS_BACKOFF_START;
 
         loop {
-            if matches!(self.state_of_blocking(service), ServiceState::Failed) {
-                return Err(ReadinessError::Failed {
-                    service,
-                    reason: "init() returned false".to_string(),
-                });
+            if matches!(
+                crate::rt::block_on(self.state_of(service)),
+                ServiceState::Failed
+            ) {
+                return Err(failed_initialization(service));
             }
 
             let state = crate::rt::block_on(proxy.readiness()).map_err(ReadinessError::Probe)?;
-            if state.is_ready() {
-                return Ok(state);
+            match readiness_action(service, timeout, start, backoff, state) {
+                ReadinessAction::Done(result) => return result,
+                ReadinessAction::Retry {
+                    step,
+                    backoff: next,
+                } => {
+                    std::thread::sleep(step);
+                    backoff = next;
+                }
             }
-
-            let elapsed = start.elapsed();
-            if elapsed >= timeout {
-                return Err(ReadinessError::Timeout {
-                    service,
-                    last: state,
-                });
-            }
-
-            let step = backoff.min(timeout - elapsed);
-            std::thread::sleep(step);
-            backoff = backoff.saturating_mul(2).min(READINESS_BACKOFF_MAX);
         }
+    }
+}
+
+/// The next step of a readiness wait after one probe.
+enum ReadinessAction {
+    /// The wait is over: a ready state or a terminal error.
+    Done(Result<ServiceState, ReadinessError>),
+    /// The probe must run again after `step`, with the next backoff duration.
+    Retry { step: Duration, backoff: Duration },
+}
+
+/// Decides whether the readiness wait continues after `state`.
+fn readiness_action(
+    service: &'static str,
+    timeout: Duration,
+    start: Instant,
+    backoff: Duration,
+    state: ServiceState,
+) -> ReadinessAction {
+    if state.is_ready() {
+        return ReadinessAction::Done(Ok(state));
+    }
+
+    let elapsed = start.elapsed();
+    if elapsed >= timeout {
+        return ReadinessAction::Done(Err(ReadinessError::Timeout {
+            service,
+            last: state,
+        }));
+    }
+
+    let step = backoff.min(timeout - elapsed);
+    ReadinessAction::Retry {
+        step,
+        backoff: backoff.saturating_mul(2).min(READINESS_BACKOFF_MAX),
+    }
+}
+
+/// The error of a local initialization that returned `false`.
+fn failed_initialization(service: &'static str) -> ReadinessError {
+    ReadinessError::Failed {
+        service,
+        reason: "init() returned false".to_string(),
     }
 }
 
@@ -713,549 +722,4 @@ fn topological_order(names: &[&'static str], deps: &[Vec<&'static str>]) -> Vec<
 }
 
 #[cfg(test)]
-mod tests {
-    use std::sync::Mutex;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    use super::*;
-
-    /// Guards the **process-global** locator, which only [`initialize_all`]
-    /// touches: it starts the registered transport channels, which is global
-    /// state and cannot run on a per-test instance. Every other test builds its
-    /// own [`ServiceLocator::new_for_test`] and needs no lock.
-    fn locator_lock() -> &'static Mutex<()> {
-        static LOCK: Mutex<()> = Mutex::new(());
-        &LOCK
-    }
-
-    /// What a mock provider remembers: how it answers, and who observed it.
-    struct MockState {
-        init_result: bool,
-        dependencies: Vec<&'static str>,
-        init_calls: Arc<AtomicUsize>,
-        init_order: Arc<Mutex<Vec<&'static str>>>,
-    }
-
-    impl Default for MockState {
-        fn default() -> Self {
-            Self {
-                init_result: true,
-                dependencies: Vec::new(),
-                init_calls: Arc::new(AtomicUsize::new(0)),
-                init_order: Arc::new(Mutex::new(Vec::new())),
-            }
-        }
-    }
-
-    /// Declares a provider mock. `SERVICE_NAME` is a constant, so two names need
-    /// two types; every instance shares the same [`MockState`] shape.
-    macro_rules! provider_mock {
-        ($name:ident, $service:literal) => {
-            struct $name(MockState);
-
-            impl ServiceNamed for $name {
-                const SERVICE_NAME: &'static str = $service;
-            }
-
-            #[async_trait::async_trait]
-            impl ServiceInit for $name {
-                fn dependencies(&self) -> Vec<&'static str> {
-                    self.0.dependencies.clone()
-                }
-            }
-
-            #[async_trait::async_trait]
-            impl ServiceLifecycle for $name {
-                async fn init(&self) -> bool {
-                    self.0.init_calls.fetch_add(1, Ordering::Relaxed);
-                    if let Ok(mut order) = self.0.init_order.lock() {
-                        order.push($service);
-                    }
-                    self.0.init_result
-                }
-            }
-        };
-    }
-
-    // A provider that is its own consumer: `get::<T>` returns the instance, no proxy.
-    provider_mock!(EchoService, "LocatorEcho");
-
-    impl ServiceConsumer for EchoService {
-        // A static constructor cannot read a per-instance counter: the tests check
-        // `Arc::ptr_eq` with the registered provider instead.
-        fn consume_proxy() -> Arc<Self> {
-            Arc::new(EchoService(MockState::default()))
-        }
-    }
-
-    // A consumer-only service: `get::<T>` must build it lazily, once.
-    struct ConfigService;
-
-    impl ServiceNamed for ConfigService {
-        const SERVICE_NAME: &'static str = "LocatorConfig";
-    }
-
-    impl ServiceConsumer for ConfigService {
-        fn consume_proxy() -> Arc<Self> {
-            Arc::new(ConfigService)
-        }
-    }
-
-    // A name shared by a provider and an unrelated consumer type.
-    provider_mock!(NamesakeProvider, "LocatorNamesake");
-
-    struct NamesakeConsumer;
-
-    impl ServiceNamed for NamesakeConsumer {
-        const SERVICE_NAME: &'static str = "LocatorNamesake";
-    }
-
-    impl ServiceConsumer for NamesakeConsumer {
-        fn consume_proxy() -> Arc<Self> {
-            Arc::new(NamesakeConsumer)
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl ServiceReadiness for NamesakeConsumer {
-        async fn readiness(&self) -> Result<ServiceState, crate::RpcError> {
-            Ok(ServiceState::Unregistered)
-        }
-    }
-
-    /// Readiness mock: the test chooses what the probe answers and whether the
-    /// initialization succeeds.
-    struct ReadyMock {
-        state: Mutex<ServiceState>,
-        init_ok: bool,
-    }
-
-    impl ReadyMock {
-        fn new(state: ServiceState) -> Arc<Self> {
-            Arc::new(Self {
-                state: Mutex::new(state),
-                init_ok: true,
-            })
-        }
-
-        fn failing() -> Arc<Self> {
-            Arc::new(Self {
-                state: Mutex::new(ServiceState::Registered),
-                init_ok: false,
-            })
-        }
-    }
-
-    impl ServiceNamed for ReadyMock {
-        const SERVICE_NAME: &'static str = "LocatorReady";
-    }
-
-    #[async_trait::async_trait]
-    impl ServiceInit for ReadyMock {
-        async fn on_init(&self) -> bool {
-            self.init_ok
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl ServiceLifecycle for ReadyMock {
-        async fn init(&self) -> bool {
-            self.init_ok
-        }
-    }
-
-    impl ServiceConsumer for ReadyMock {
-        fn consume_proxy() -> Arc<Self> {
-            Arc::new(Self {
-                state: Mutex::new(ServiceState::Registered),
-                init_ok: true,
-            })
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl ServiceReadiness for ReadyMock {
-        async fn readiness(&self) -> Result<ServiceState, crate::RpcError> {
-            Ok(*self.state.lock().unwrap_or_else(|e| e.into_inner()))
-        }
-    }
-
-    provider_mock!(FirstService, "LocatorFirst");
-    provider_mock!(SecondService, "LocatorSecond");
-    provider_mock!(BrokenService, "LocatorBroken");
-
-    #[test]
-    fn a_registered_provider_is_handed_back_without_a_proxy() {
-        let locator = ServiceLocator::new_for_test();
-
-        let state = MockState {
-            init_result: true,
-            ..MockState::default()
-        };
-        let init_calls = state.init_calls.clone();
-        let provider = Arc::new(EchoService(state));
-
-        assert!(
-            !pollster::block_on(locator.register(provider.clone())),
-            "a fresh name is an addition, not a replacement"
-        );
-        // Absolute, not a delta: the registry is private to this test.
-        assert_eq!(locator.service_count(), 1, "one name, one entry");
-        assert!(locator.service_names().contains(&"LocatorEcho"));
-
-        // Fast-path 1: the same instance back proves no proxy was built.
-        let fetched = pollster::block_on(locator.get::<EchoService>())
-            .expect("a registered provider is returned");
-        assert!(
-            Arc::ptr_eq(&fetched, &provider),
-            "the very same instance must come back"
-        );
-        assert_eq!(
-            init_calls.load(Ordering::Relaxed),
-            0,
-            "registering a service runs no initialization hook"
-        );
-    }
-
-    /// Re-registering a name **replaces** the previous entry: the count does not
-    /// grow, and `register` says so. This is the regression guard for the
-    /// order-dependent test that assumed a fresh registry.
-    #[test]
-    fn registering_the_same_name_twice_replaces_the_entry() {
-        let locator = ServiceLocator::new_for_test();
-
-        let first =
-            pollster::block_on(locator.register(Arc::new(EchoService(MockState::default()))));
-        let second =
-            pollster::block_on(locator.register(Arc::new(EchoService(MockState::default()))));
-
-        assert!(!first, "the name was new");
-        assert!(second, "the second registration replaces the first");
-        assert_eq!(locator.service_count(), 1, "one name maps to one entry");
-    }
-
-    #[test]
-    fn an_unregistered_service_is_built_once_and_cached() {
-        let locator = ServiceLocator::new_for_test();
-
-        // Slow path: the proxy is built, then cached (fast-path 2 answers next).
-        let first = pollster::block_on(locator.get::<ConfigService>()).expect("a proxy is built");
-        let second = pollster::block_on(locator.get::<ConfigService>()).expect("the cache answers");
-
-        // The same `Arc` twice is what "built once" means: a second build would
-        // hand back a different allocation.
-        assert!(Arc::ptr_eq(&first, &second), "the cached proxy is reused");
-        assert_eq!(first.service_name(), "LocatorConfig");
-        // A lazily built proxy is not a registered provider.
-        assert!(!locator.service_names().contains(&"LocatorConfig"));
-    }
-
-    #[test]
-    fn a_name_registered_under_another_type_is_not_returned() {
-        let locator = ServiceLocator::new_for_test();
-        pollster::block_on(locator.register(Arc::new(NamesakeProvider(MockState::default()))));
-
-        // Registered under another type: `None` rather than a foreign instance.
-        assert!(pollster::block_on(locator.get::<NamesakeConsumer>()).is_none());
-    }
-
-    #[test]
-    fn initialize_all_orders_dependencies_and_reports_a_failure() {
-        // `initialize_all` starts global transport channels: process-wide locator.
-        let _guard = locator_lock().lock().unwrap_or_else(|e| e.into_inner());
-        let locator = ServiceLocator::global();
-
-        let init_order: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
-        let second = Arc::new(SecondService(MockState {
-            init_order: init_order.clone(),
-            ..MockState::default()
-        }));
-        // `First` depends on `Second`, registered first: the sort must reorder.
-        let first = Arc::new(FirstService(MockState {
-            dependencies: vec!["LocatorSecond"],
-            init_order: init_order.clone(),
-            ..MockState::default()
-        }));
-        pollster::block_on(locator.register(first.clone()));
-        pollster::block_on(locator.register(second.clone()));
-
-        pollster::block_on(locator.initialize_all()).expect("every service initializes");
-
-        let recorded = init_order.lock().expect("init order").clone();
-        let first_at = recorded
-            .iter()
-            .position(|name| *name == "LocatorFirst")
-            .expect("First was initialized");
-        let second_at = recorded
-            .iter()
-            .position(|name| *name == "LocatorSecond")
-            .expect("Second was initialized");
-        assert!(
-            second_at < first_at,
-            "a dependency must initialize first: {recorded:?}"
-        );
-        assert_eq!(first.0.init_calls.load(Ordering::Relaxed), 1);
-        assert_eq!(second.0.init_calls.load(Ordering::Relaxed), 1);
-
-        // A provider that refuses to initialize aborts the pass, and names itself.
-        let broken = Arc::new(BrokenService(MockState {
-            init_result: false,
-            ..MockState::default()
-        }));
-        pollster::block_on(locator.register(broken));
-        let error = pollster::block_on(locator.initialize_all()).expect_err("the pass fails");
-        assert!(error.contains("LocatorBroken"), "{error}");
-    }
-
-    #[test]
-    fn shutdown_handles_are_registered_on_the_locator() {
-        let locator = ServiceLocator::new_for_test();
-        // Both handles complete immediately, so taking ownership of them is the
-        // whole behaviour under test.
-        locator.register_shutdown_handle(crate::rt::spawn_blocking(|| {}));
-        locator.register_shutdown_thread(std::thread::spawn(|| {}));
-    }
-
-    #[test]
-    fn dependencies_come_first() {
-        // `DatabaseService` depends on `ConfigService`, registered after it.
-        let names = ["DatabaseService", "ConfigService"];
-        let deps = [vec!["ConfigService"], vec![]];
-        assert_eq!(topological_order(&names, &deps), vec![1, 0]);
-    }
-
-    #[test]
-    fn independent_services_keep_the_registration_order() {
-        let names = ["A", "B", "C"];
-        let deps = [vec![], vec![], vec![]];
-        assert_eq!(topological_order(&names, &deps), vec![0, 1, 2]);
-    }
-
-    #[test]
-    fn external_dependencies_do_not_block() {
-        // `A` depends on a service provided by another process.
-        let names = ["A"];
-        let deps = [vec!["RemoteService"]];
-        assert_eq!(topological_order(&names, &deps), vec![0]);
-    }
-
-    #[test]
-    fn a_cycle_falls_back_to_the_registration_order() {
-        let names = ["A", "B"];
-        let deps = [vec!["B"], vec!["A"]];
-        let order = topological_order(&names, &deps);
-        assert_eq!(order.len(), 2);
-        assert!(order.contains(&0) && order.contains(&1));
-    }
-
-    #[test]
-    fn chained_dependencies_are_fully_ordered() {
-        let names = ["C", "B", "A"];
-        let deps = [vec!["B"], vec!["A"], vec![]];
-        assert_eq!(topological_order(&names, &deps), vec![2, 1, 0]);
-    }
-
-    #[test]
-    fn a_dependency_registered_by_another_process_is_external() {
-        // The dependency belongs to another process and must not hold the pass up.
-        let names = ["LocatorFirst"];
-        let deps = [vec!["LocatorSecond"]];
-        assert_eq!(topological_order(&names, &deps), vec![0]);
-    }
-
-    #[test]
-    fn a_self_dependency_is_a_cycle() {
-        let names = ["A"];
-        let deps = [vec!["A"]];
-        // The fallback returns the remaining indices rather than looping forever.
-        assert_eq!(topological_order(&names, &deps), vec![0]);
-    }
-
-    #[test]
-    fn an_empty_registry_orders_nothing() {
-        assert!(topological_order(&[], &[]).is_empty());
-    }
-
-    /// The blocking twin returns the very same registered instance, without
-    /// entering a runtime.
-    #[test]
-    fn get_blocking_hands_back_the_registered_provider() {
-        let locator = ServiceLocator::new_for_test();
-
-        let provider = Arc::new(EchoService(MockState::default()));
-        pollster::block_on(locator.register(provider.clone()));
-
-        let fetched = locator
-            .get_blocking::<EchoService>()
-            .expect("a registered provider is returned");
-        assert!(Arc::ptr_eq(&fetched, &provider));
-    }
-
-    /// The blocking twin builds a consumer proxy lazily, then serves it from the
-    /// cache — a lazily built proxy is never a registered provider.
-    #[test]
-    fn get_blocking_builds_and_caches_a_consumer_proxy() {
-        let locator = ServiceLocator::new_for_test();
-
-        let first = locator
-            .get_blocking::<ConfigService>()
-            .expect("a proxy is built");
-        let second = locator
-            .get_blocking::<ConfigService>()
-            .expect("the cache answers");
-
-        assert!(Arc::ptr_eq(&first, &second), "the cached proxy is reused");
-        assert_eq!(first.service_name(), "LocatorConfig");
-        assert!(!locator.service_names().contains(&"LocatorConfig"));
-    }
-
-    // ── Readiness ─────────────────────────────────────────────────────
-
-    #[test]
-    fn state_of_tracks_the_initialization_pass() {
-        let _guard = locator_lock().lock().unwrap_or_else(|e| e.into_inner());
-        let locator = ServiceLocator::new_for_test();
-
-        assert_eq!(
-            pollster::block_on(locator.state_of("LocatorReady")),
-            ServiceState::Unregistered,
-            "an unknown name has no recorded state"
-        );
-
-        pollster::block_on(locator.register(ReadyMock::new(ServiceState::Unregistered)));
-        assert_eq!(
-            pollster::block_on(locator.state_of("LocatorReady")),
-            ServiceState::Registered,
-            "registration records the entry"
-        );
-
-        pollster::block_on(locator.initialize_all()).expect("the service initializes");
-        assert_eq!(
-            pollster::block_on(locator.state_of("LocatorReady")),
-            ServiceState::Ready,
-            "a successful init() moves the state to Ready"
-        );
-
-        pollster::block_on(locator.register(ReadyMock::failing()));
-        let error = pollster::block_on(locator.initialize_all()).expect_err("the pass fails");
-        assert!(error.contains("LocatorReady"), "{error}");
-        assert_eq!(
-            pollster::block_on(locator.state_of("LocatorReady")),
-            ServiceState::Failed,
-            "a failed init() moves the state to Failed"
-        );
-    }
-
-    #[test]
-    fn wait_until_ready_returns_the_probe_state_when_ready() {
-        let locator = ServiceLocator::new_for_test();
-        let mock = ReadyMock::new(ServiceState::Ready);
-        pollster::block_on(locator.register(mock));
-
-        // `test_block_on`, not `pollster::block_on`: the readiness backoff sleeps
-        // through `rt::sleep`, which under the `tokio` facade needs an active
-        // runtime — exactly what the test helper supplies.
-        let state = crate::rt::test_block_on(
-            locator.wait_until_ready::<ReadyMock>(Duration::from_millis(50)),
-        )
-        .expect("the probe already reports a ready state");
-        assert_eq!(state, ServiceState::Ready);
-    }
-
-    #[test]
-    fn wait_until_ready_times_out_with_the_last_state() {
-        let locator = ServiceLocator::new_for_test();
-        let mock = ReadyMock::new(ServiceState::Unregistered);
-        pollster::block_on(locator.register(mock));
-
-        let error = crate::rt::test_block_on(
-            locator.wait_until_ready::<ReadyMock>(Duration::from_millis(20)),
-        )
-        .expect_err("nothing makes the mock ready");
-        assert!(
-            matches!(
-                error,
-                ReadinessError::Timeout {
-                    service: "LocatorReady",
-                    last: ServiceState::Unregistered
-                }
-            ),
-            "unexpected error: {error}"
-        );
-    }
-
-    #[test]
-    fn a_zero_timeout_probes_once_and_times_out() {
-        let locator = ServiceLocator::new_for_test();
-        let mock = ReadyMock::new(ServiceState::Registered);
-        pollster::block_on(locator.register(mock));
-
-        let error = crate::rt::test_block_on(locator.wait_until_ready::<ReadyMock>(Duration::ZERO))
-            .expect_err("a zero timeout never waits");
-        assert!(
-            matches!(
-                error,
-                ReadinessError::Timeout {
-                    last: ServiceState::Registered,
-                    ..
-                }
-            ),
-            "unexpected error: {error}"
-        );
-    }
-
-    #[test]
-    fn wait_until_ready_fails_fast_on_a_failed_init() {
-        let _guard = locator_lock().lock().unwrap_or_else(|e| e.into_inner());
-        let locator = ServiceLocator::new_for_test();
-        pollster::block_on(locator.register(ReadyMock::failing()));
-        pollster::block_on(locator.initialize_all()).expect_err("the pass fails");
-
-        let start = Instant::now();
-        let error = crate::rt::test_block_on(
-            locator.wait_until_ready::<ReadyMock>(Duration::from_secs(30)),
-        )
-        .expect_err("a failed init is deterministic");
-        assert!(
-            matches!(
-                error,
-                ReadinessError::Failed {
-                    service: "LocatorReady",
-                    ..
-                }
-            ),
-            "unexpected error: {error}"
-        );
-        assert!(
-            start.elapsed() < Duration::from_secs(1),
-            "a failed init must not wait for the deadline"
-        );
-    }
-
-    #[test]
-    fn wait_until_ready_reports_an_unknown_service() {
-        let locator = ServiceLocator::new_for_test();
-        pollster::block_on(locator.register(Arc::new(NamesakeProvider(MockState::default()))));
-
-        let error = crate::rt::test_block_on(
-            locator.wait_until_ready::<NamesakeConsumer>(Duration::from_millis(10)),
-        )
-        .expect_err("the registered name belongs to another type");
-        assert!(
-            matches!(error, ReadinessError::UnknownService("LocatorNamesake")),
-            "unexpected error: {error}"
-        );
-    }
-
-    #[test]
-    fn wait_until_ready_blocking_returns_the_probe_state() {
-        let locator = ServiceLocator::new_for_test();
-        let mock = ReadyMock::new(ServiceState::Ready);
-        pollster::block_on(locator.register(mock));
-
-        let state = locator
-            .wait_until_ready_blocking::<ReadyMock>(Duration::from_millis(50))
-            .expect("the probe already reports a ready state");
-        assert_eq!(state, ServiceState::Ready);
-    }
-}
+mod tests;

@@ -213,6 +213,35 @@ pub(crate) fn adopt_edge(raw: Option<&str>) {
     }
 }
 
+/// Builds the `DEBUG` span of one gateway request, adopting an incoming
+/// `traceparent`.
+///
+/// The filter pre-check and the span share the same target and field list, so the
+/// one-shot adoption is handed over only when the span will exist. The macro is
+/// expanded at the call site, which keeps `module_path!()` pointing at the
+/// gateway module that invokes it.
+macro_rules! gateway_span {
+    ($target:expr, $raw_traceparent:expr, $kind:expr, $($field:ident = $value:expr),+ $(,)?) => {{
+        if !tracing::span_enabled!(
+            target: $target,
+            tracing::Level::DEBUG,
+            kind,
+            $($field),+
+        ) {
+            return tracing::Span::none();
+        }
+        $crate::trace::adopt_edge($raw_traceparent);
+        tracing::debug_span!(
+            target: $target,
+            "gateway",
+            kind = $kind,
+            $($field = $value,)+
+        )
+    }};
+}
+
+pub(crate) use gateway_span;
+
 /// The dispatch of [`inject`], with the hooks passed in.
 ///
 /// Taking them as a parameter is what makes the contract testable without

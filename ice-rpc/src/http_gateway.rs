@@ -140,40 +140,26 @@
 // Each `http-*` feature brings its own trillium runtime adapter; the module is
 // compiled only when one of them is on.
 use crate::gateway_registry::JsonInvokerRegistry;
-use crate::json::{
-    JsonCallError, JsonInvoker, JsonInvokerFactory, JsonMethodInfo, JsonOutcome, first_json,
-};
+use crate::json::{JsonCallError, JsonInvokerFactory, JsonOutcome, first_json};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
 use trillium::{Conn, Handler, Method};
 
-/// How the gateway answers the `Origin` header of a cross-origin request.
-///
-/// A browser sends an `Origin` header on a cross-origin request; a non-browser
-/// client usually sends none and is never refused by an allowlist policy.
-#[non_exhaustive]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum OriginPolicy {
-    /// Refuse an origin that matches no listed domain, and echo an accepted
-    /// origin in `Access-Control-Allow-Origin`.
-    ///
-    /// Each entry is a host domain: `example.com` accepts `https://example.com`
-    /// and any subdomain (`https://app.example.com`), but not
-    /// `https://evil-example.com`. An empty list refuses every `Origin`, which
-    /// leaves the gateway usable by non-browser clients only.
-    AllowDomains(Vec<String>),
-    /// Echo any request origin: the gateway refuses none.
-    ///
-    /// Convenient for a page served from an unknown host, but it disables the
-    /// origin check the default policy provides.
-    AllowAny,
-    /// Do not handle CORS at all: no preflight answer, no
-    /// `Access-Control-Allow-Origin` header, and no origin refusal.
-    ///
-    /// For a gateway behind a reverse proxy that owns the CORS policy.
-    Disabled,
-}
+mod cors;
+mod introspection;
+mod query;
+
+#[cfg(test)]
+mod tests;
+
+pub use cors::OriginPolicy;
+use cors::{allowed_origin_domain, is_origin_allowed};
+use introspection::{
+    IntrospectionRoute, introspection_filter, introspection_route, introspection_schema,
+    introspection_services,
+};
+use query::{params_to_json, parse_json_body, parse_query_string, split_path};
 
 /// Whether the gateway serves the read-only `/_rpc/...` routes.
 #[non_exhaustive]
@@ -362,24 +348,38 @@ impl HttpGateway {
         self.cors(conn, origin).halt()
     }
 
-    /// Answers `404 E_UNKNOWN_ROUTE`, the historical answer for a path the
-    /// gateway does not serve.
-    fn unknown_route(&self, conn: Conn, origin: Option<&str>) -> Conn {
+    /// Builds a JSON error response with the CORS headers of `origin`.
+    fn cors_error(
+        &self,
+        conn: Conn,
+        origin: Option<&str>,
+        status: u16,
+        code: &str,
+        message: impl Into<String>,
+    ) -> Conn {
         self.cors(
-            json_response(
-                conn,
-                404,
-                error_body(
-                    "E_UNKNOWN_ROUTE",
-                    "Invalid route. Expected URL format: /{service}/{method}",
-                ),
-            ),
+            json_response(conn, status, error_body(code, message)),
             origin,
         )
     }
-}
 
-impl HttpGateway {
+    /// Answers a request whose verb the route does not support.
+    fn method_not_allowed(&self, conn: Conn, origin: Option<&str>, message: &str) -> Conn {
+        self.cors_error(conn, origin, 405, "E_METHOD_NOT_ALLOWED", message)
+    }
+
+    /// Answers `404 E_UNKNOWN_ROUTE`, the historical answer for a path the
+    /// gateway does not serve.
+    fn unknown_route(&self, conn: Conn, origin: Option<&str>) -> Conn {
+        self.cors_error(
+            conn,
+            origin,
+            404,
+            "E_UNKNOWN_ROUTE",
+            "Invalid route. Expected URL format: /{service}/{method}",
+        )
+    }
+
     /// Serves one request: routing, origin policy, CORS and dispatch.
     ///
     /// The tracing span of the request is entered around this future by `run`,
@@ -395,8 +395,9 @@ impl HttpGateway {
 
         // Origin check. The header is the only browser-originated input here, so
         // it is validated once and reused for the CORS response headers.
-        let origin = conn.request_headers().get_str("origin").map(str::to_string);
-        if let Some(origin) = origin.as_deref()
+        let origin_header = conn.request_headers().get_str("origin").map(str::to_string);
+        let origin = origin_header.as_deref();
+        if let Some(origin) = origin
             && let Some(message) = self.origin_rejection(origin)
         {
             log::warn!("Origin rejected: '{origin}' ({message})");
@@ -407,16 +408,11 @@ impl HttpGateway {
         // body. Answering it is what makes the gateway usable from a Web page;
         // without an Origin, or with CORS disabled, the historical 405 is kept.
         if matches!(conn.method(), Method::Options) {
-            return match (&self.config.origin, origin.as_deref()) {
-                (OriginPolicy::Disabled, _) | (_, None) => json_response(
-                    conn,
-                    405,
-                    error_body(
-                        "E_METHOD_NOT_ALLOWED",
-                        "Method not allowed. Use GET or POST.",
-                    ),
-                ),
-                (_, Some(_)) => self.cors_preflight(conn, origin.as_deref()),
+            return match (&self.config.origin, origin) {
+                (OriginPolicy::Disabled, _) | (_, None) => {
+                    self.method_not_allowed(conn, origin, "Method not allowed. Use GET or POST.")
+                }
+                (_, Some(_)) => self.cors_preflight(conn, origin),
             };
         }
 
@@ -427,25 +423,16 @@ impl HttpGateway {
             && let Some(route) = introspection_route(conn.path())
         {
             if !matches!(conn.method(), Method::Get) {
-                return self.cors(
-                    json_response(
-                        conn,
-                        405,
-                        error_body(
-                            "E_METHOD_NOT_ALLOWED",
-                            "Introspection routes are read-only: use GET.",
-                        ),
-                    ),
-                    origin.as_deref(),
+                return self.method_not_allowed(
+                    conn,
+                    origin,
+                    "Introspection routes are read-only: use GET.",
                 );
             }
             let filter = match introspection_filter(conn.querystring()) {
                 Ok(filter) => filter,
                 Err(message) => {
-                    return self.cors(
-                        json_response(conn, 400, error_body("E_INVALID_ARGS", message)),
-                        origin.as_deref(),
-                    );
+                    return self.cors_error(conn, origin, 400, "E_INVALID_ARGS", message);
                 }
             };
             let body = match route {
@@ -455,15 +442,10 @@ impl HttpGateway {
                 IntrospectionRoute::Schema => introspection_schema(&self.registry, &filter).await,
             };
             return match body {
-                Ok(body) => self.cors(json_response(conn, 200, body), origin.as_deref()),
-                Err(failure) => self.cors(
-                    json_response(
-                        conn,
-                        failure.status,
-                        error_body(failure.code, failure.message),
-                    ),
-                    origin.as_deref(),
-                ),
+                Ok(body) => self.cors(json_response(conn, 200, body), origin),
+                Err(failure) => {
+                    self.cors_error(conn, origin, failure.status, failure.code, failure.message)
+                }
             };
         }
 
@@ -472,11 +454,11 @@ impl HttpGateway {
         // misleading. `Unmatched::Decline` returned before this point, so only
         // `Unmatched::NotFound` reaches the answer below.
         if introspection_route(conn.path()).is_some() {
-            return self.unknown_route(conn, origin.as_deref());
+            return self.unknown_route(conn, origin);
         }
 
         let Some((service, method)) = split_path(conn.path()) else {
-            return self.unknown_route(conn, origin.as_deref());
+            return self.unknown_route(conn, origin);
         };
 
         let response = match conn.method() {
@@ -491,26 +473,22 @@ impl HttpGateway {
                 let json_params = match parse_json_body(&body) {
                     Ok(value) => value,
                     Err(message) => {
-                        return self.cors(
-                            json_response(conn, 400, error_body("E_INVALID_JSON", message)),
-                            origin.as_deref(),
-                        );
+                        return self.cors_error(conn, origin, 400, "E_INVALID_JSON", message);
                     }
                 };
                 invoke_service(&self.registry, &service, &method, json_params, conn).await
             }
             // The route exists and the verb is wrong; the answer still carries
             // the CORS headers of the policy.
-            _ => json_response(
-                conn,
-                405,
-                error_body(
-                    "E_METHOD_NOT_ALLOWED",
+            _ => {
+                return self.method_not_allowed(
+                    conn,
+                    origin,
                     "Method not allowed. Use GET or POST.",
-                ),
-            ),
+                );
+            }
         };
-        self.cors(response, origin.as_deref())
+        self.cors(response, origin)
     }
 }
 
@@ -521,21 +499,7 @@ impl HttpGateway {
 /// the next span of the thread (the same rule as `rpc_span_enabled!`).
 #[cfg(feature = "tracing")]
 fn request_span(raw_traceparent: Option<&str>, path: &str) -> tracing::Span {
-    if !tracing::span_enabled!(
-        target: module_path!(),
-        tracing::Level::DEBUG,
-        kind,
-        path,
-    ) {
-        return tracing::Span::none();
-    }
-    crate::trace::adopt_edge(raw_traceparent);
-    tracing::debug_span!(
-        target: module_path!(),
-        "gateway",
-        kind = "http",
-        path = path,
-    )
+    crate::trace::gateway_span!(module_path!(), raw_traceparent, "http", path = path)
 }
 
 impl Handler for HttpGateway {
@@ -561,267 +525,6 @@ impl Handler for HttpGateway {
     }
 }
 
-/// Splits the request path into `(service, method)`.
-///
-/// Expects exactly two non-empty segments: `/{service}/{method}`.
-fn split_path(path: &str) -> Option<(String, String)> {
-    let trimmed = path.trim_matches('/');
-    if trimmed.is_empty() {
-        return None;
-    }
-    let mut segments = trimmed.split('/');
-    let service = segments.next()?.to_string();
-    let method = segments.next()?.to_string();
-    if segments.next().is_some() {
-        // More than two segments.
-        return None;
-    }
-    if service.is_empty() || method.is_empty() {
-        return None;
-    }
-    Some((service, method))
-}
-
-/// Parses a raw query string (`a=b&c=d`) into a map of decoded strings.
-///
-/// Trillium does not ship a query-string parser; this minimal implementation
-/// covers the subset used by the gateway: scalar values, `+` as space, and
-/// percent-encoding.
-fn parse_query_string(querystring: &str) -> HashMap<String, String> {
-    let mut params = HashMap::new();
-    if querystring.is_empty() {
-        return params;
-    }
-    for pair in querystring.split('&') {
-        let (key, value) = match pair.split_once('=') {
-            Some((k, v)) => (k, v),
-            None => (pair, ""),
-        };
-        params.insert(percent_decode(key), percent_decode(value));
-    }
-    params
-}
-
-/// Minimal percent-decoder supporting `%XX` escapes and `+` as space.
-fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'+' => {
-                out.push(b' ');
-                i += 1;
-            }
-            b'%' if i + 2 < bytes.len() => {
-                match (hex_value(bytes[i + 1]), hex_value(bytes[i + 2])) {
-                    (Some(hi), Some(lo)) => {
-                        out.push((hi << 4) | lo);
-                    }
-                    _ => out.extend_from_slice(&bytes[i..i + 3]),
-                }
-                i += 3;
-            }
-            b => {
-                out.push(b);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-/// Returns the numeric value of a hexadecimal digit.
-fn hex_value(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
-/// The read-only introspection route matched by [`introspection_route`].
-#[derive(Clone, Copy)]
-enum IntrospectionRoute {
-    /// `GET /_rpc/services`: service names and method names.
-    Services,
-    /// `GET /_rpc/schema`: the full declared surface.
-    Schema,
-}
-
-/// Recognizes the introspection routes.
-///
-/// The paths are matched before `/{service}/{method}` so a service named `_rpc`
-/// cannot shadow them. A trailing slash is accepted.
-fn introspection_route(path: &str) -> Option<IntrospectionRoute> {
-    match path.trim_matches('/') {
-        "_rpc/services" => Some(IntrospectionRoute::Services),
-        "_rpc/schema" => Some(IntrospectionRoute::Schema),
-        _ => None,
-    }
-}
-
-/// Optional filters of an introspection request.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-struct IntrospectionFilter {
-    /// Only this service, when present.
-    service: Option<String>,
-    /// Only this method of `service`, when present.
-    method: Option<String>,
-}
-
-impl IntrospectionFilter {
-    /// Returns whether the request asks for the full surface.
-    fn is_empty(&self) -> bool {
-        self.service.is_none() && self.method.is_none()
-    }
-}
-
-/// Parses and validates the `service` and `method` query parameters.
-///
-/// `method` without `service` is refused: a method name is only unique within
-/// one service. An empty value is refused too, because it is a client bug rather
-/// than a meaningful filter.
-fn introspection_filter(query: &str) -> Result<IntrospectionFilter, String> {
-    let params = parse_query_string(query);
-    let service = params.get("service").cloned();
-    let method = params.get("method").cloned();
-
-    if service.as_deref() == Some("") {
-        return Err("the 'service' query parameter must not be empty".to_string());
-    }
-    if method.as_deref() == Some("") {
-        return Err("the 'method' query parameter must not be empty".to_string());
-    }
-    if method.is_some() && service.is_none() {
-        return Err("the 'method' query parameter requires 'service'".to_string());
-    }
-
-    Ok(IntrospectionFilter { service, method })
-}
-
-/// Why an introspection request could not be answered.
-#[derive(Debug)]
-struct IntrospectionFailure {
-    status: u16,
-    code: &'static str,
-    message: String,
-}
-
-impl IntrospectionFailure {
-    fn unknown_service(service: &str) -> Self {
-        Self {
-            status: 404,
-            code: "E_UNKNOWN_SERVICE",
-            message: format!("unknown service '{service}'"),
-        }
-    }
-
-    fn unknown_method(service: &str, method: &str) -> Self {
-        Self {
-            status: 404,
-            code: "E_UNKNOWN_METHOD",
-            message: format!("'{service}' has no method '{method}'"),
-        }
-    }
-}
-
-/// Lists the exposed services and their method names.
-///
-/// A filtered request switches to the detailed schema shape: a list of names
-/// cannot answer what the selected method expects.
-async fn introspection_services(
-    registry: &JsonInvokerRegistry,
-    filter: &IntrospectionFilter,
-) -> Result<Value, IntrospectionFailure> {
-    if !filter.is_empty() {
-        return introspection_schema(registry, filter).await;
-    }
-
-    let mut services = Vec::new();
-    for name in registry.service_names() {
-        let methods = match registry.get_or_create(name).await {
-            Some(invoker) => invoker
-                .methods()
-                .iter()
-                .map(|method| Value::String(method.name.to_string()))
-                .collect(),
-            None => Vec::new(),
-        };
-        services.push(serde_json::json!({ "name": name, "methods": methods }));
-    }
-    Ok(serde_json::json!({
-        "protocol": crate::codegen::PROTOCOL_VERSION,
-        "services": services,
-    }))
-}
-
-/// Describes the exposed services, their arguments and their return types.
-async fn introspection_schema(
-    registry: &JsonInvokerRegistry,
-    filter: &IntrospectionFilter,
-) -> Result<Value, IntrospectionFailure> {
-    let mut services = Vec::new();
-    if let Some(service) = &filter.service {
-        let invoker = registry
-            .get_or_create(service)
-            .await
-            .ok_or_else(|| IntrospectionFailure::unknown_service(service))?;
-        services.push(schema_for_service(service, invoker.as_ref(), filter)?);
-    } else {
-        for name in registry.service_names() {
-            let invoker = registry
-                .get_or_create(name)
-                .await
-                .ok_or_else(|| IntrospectionFailure::unknown_service(name))?;
-            services.push(schema_for_service(name, invoker.as_ref(), filter)?);
-        }
-    }
-    Ok(serde_json::json!({
-        "protocol": crate::codegen::PROTOCOL_VERSION,
-        "services": services,
-    }))
-}
-
-/// Builds the schema of one service, optionally restricted to one method.
-fn schema_for_service(
-    service: &str,
-    invoker: &dyn JsonInvoker,
-    filter: &IntrospectionFilter,
-) -> Result<Value, IntrospectionFailure> {
-    let methods: Vec<Value> = match &filter.method {
-        Some(method) => {
-            let found = invoker
-                .methods()
-                .iter()
-                .find(|candidate| candidate.name == method)
-                .ok_or_else(|| IntrospectionFailure::unknown_method(service, method))?;
-            vec![method_schema(found)]
-        }
-        None => invoker.methods().iter().map(method_schema).collect(),
-    };
-    Ok(serde_json::json!({ "name": service, "methods": methods }))
-}
-
-/// Builds the schema of one method.
-fn method_schema(method: &JsonMethodInfo) -> Value {
-    let args: Vec<Value> = method
-        .args
-        .iter()
-        .map(|arg| serde_json::json!({ "name": arg.name, "type": arg.type_name }))
-        .collect();
-    serde_json::json!({
-        "name": method.name,
-        "args": args,
-        "returns": { "ok": method.ok_type, "error": method.err_type },
-        "oneway": method.oneway,
-        // Every non-one-way method is served through the stream view; a unary
-        // caller uses `first_json`, which takes the first event.
-        "streaming": !method.oneway,
-    })
-}
-
 /// Builds the JSON body of a failure, with the stable code every JSON transport
 /// exposes.
 ///
@@ -833,20 +536,6 @@ fn error_body(code: &str, error: impl Into<String>) -> Value {
         "code": code,
         "error": error.into(),
     })
-}
-
-/// Parses the body of a `POST`.
-///
-/// An empty body keeps its historical meaning — "no argument" — so a zero-argument
-/// method called with `curl -X POST` still works. A non-empty body that is not
-/// valid JSON is reported as `E_INVALID_JSON` instead of being silently passed as
-/// `null`, which used to surface as a misleading invalid-parameter error.
-fn parse_json_body(body: &str) -> Result<Value, String> {
-    if body.trim().is_empty() {
-        return Ok(Value::Null);
-    }
-    serde_json::from_str(body)
-        .map_err(|error| format!("the request body is not valid JSON: {error}"))
 }
 
 /// Builds a JSON response with the given status code.
@@ -877,56 +566,6 @@ fn ok_body(data: Value) -> Value {
     body.insert("status".to_owned(), Value::String("ok".to_owned()));
     body.insert("data".to_owned(), data);
     Value::Object(body)
-}
-
-/// Converts the HTTP query params into a JSON object.
-///
-/// Scalar values are interpreted as JSON:
-/// - `"true"` / `"false"` → boolean
-/// - integers → integer number
-/// - otherwise → string
-fn params_to_json(params: &HashMap<String, String>) -> Value {
-    match params.len() {
-        0 => Value::Null,
-        // Single parameter: pass the value directly, without the key.
-        1 => match params.values().next() {
-            Some(val) => parse_scalar(val),
-            // Defensive: never abort the process here.
-            None => Value::Null,
-        },
-        _ => Value::Object(
-            params
-                .iter()
-                .map(|(k, v)| (k.clone(), parse_scalar(v)))
-                .collect(),
-        ),
-    }
-}
-
-/// Tries to interpret a string as a JSON scalar.
-fn parse_scalar(s: &str) -> Value {
-    if s.is_empty() {
-        return Value::String(String::new());
-    }
-    if s.eq_ignore_ascii_case("true") {
-        return Value::Bool(true);
-    }
-    if s.eq_ignore_ascii_case("false") {
-        return Value::Bool(false);
-    }
-    if s.eq_ignore_ascii_case("null") || s.eq_ignore_ascii_case("none") {
-        return Value::Null;
-    }
-    if let Ok(n) = s.parse::<i64>() {
-        return Value::Number(n.into());
-    }
-    if let Ok(n) = s.parse::<f64>()
-        && n.is_finite()
-        && let Some(num) = serde_json::Number::from_f64(n)
-    {
-        return Value::Number(num);
-    }
-    Value::String(s.to_string())
 }
 
 /// Calls the service through its JSON view and formats the HTTP response.
@@ -1007,50 +646,6 @@ async fn invoke_service(
             json_response(conn, status, error_body(code, message))
         }
     }
-}
-
-/// Default domain of the HTTP `Origin` allowlist.
-///
-/// The historical single-domain policy: an `Origin` must name `{domain}` or one
-/// of its subdomains. Default: `"my-domain.com"`, overridable through the
-/// `ICE_HTTP_ALLOWED_ORIGIN` environment variable. [`HttpGatewayConfig::new()`]
-/// reads it; an explicit [`OriginPolicy`] never consults the environment.
-fn allowed_origin_domain() -> String {
-    std::env::var("ICE_HTTP_ALLOWED_ORIGIN")
-        .ok()
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| "my-domain.com".to_string())
-}
-
-/// Checks whether an `Origin` header value matches one of the allowed domains.
-///
-/// The host of the origin is compared to each entry: an entry accepts its exact
-/// host and any subdomain of it. A scheme-less origin is accepted as a bare host,
-/// which is what a browser never sends but a test may.
-fn is_origin_allowed(origin: &str, domains: &[String]) -> bool {
-    // Host of the origin URL ("https://sub.my-domain.com:8080" → "sub.my-domain.com").
-    let host = origin
-        .strip_prefix("https://")
-        .or_else(|| origin.strip_prefix("http://"))
-        .unwrap_or(origin)
-        .split(':')
-        .next()
-        .unwrap_or("")
-        .split('/')
-        .next()
-        .unwrap_or("");
-
-    if host.is_empty() {
-        return false;
-    }
-
-    domains.iter().any(|domain| {
-        !domain.is_empty()
-            && (host == domain
-                || host
-                    .strip_suffix(domain.as_str())
-                    .is_some_and(|prefix| prefix.ends_with('.')))
-    })
 }
 
 /// Builds the REST handler over an existing invoker registry.
@@ -1191,407 +786,4 @@ pub async fn start_http_server(port: u16, factories: HashMap<&'static str, JsonI
     serve_trillium(address, port, http_handler(registry, config)).await;
 
     log::info!("HTTP server stopped.");
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::json::{JsonArgInfo, JsonEventSink, JsonInvoker, JsonMethodInfo};
-
-    /// The declared surface of the fake service used by the introspection tests.
-    static DEMO_METHODS: &[JsonMethodInfo] = &[JsonMethodInfo::new(
-        "ping",
-        &[JsonArgInfo::new("name", "String")],
-        "bool",
-        "String",
-        false,
-    )];
-
-    /// A JSON view that only carries metadata.
-    struct DemoInvoker;
-
-    #[async_trait::async_trait]
-    impl JsonInvoker for DemoInvoker {
-        fn service_name(&self) -> &'static str {
-            "Demo"
-        }
-
-        fn methods(&self) -> &'static [JsonMethodInfo] {
-            DEMO_METHODS
-        }
-
-        async fn invoke_json_stream(
-            &self,
-            _method: &str,
-            _args: Value,
-            _sink: JsonEventSink,
-        ) -> Option<()> {
-            None
-        }
-    }
-
-    fn demo_factory() -> std::sync::Arc<dyn JsonInvoker> {
-        std::sync::Arc::new(DemoInvoker)
-    }
-
-    fn demo_registry() -> JsonInvokerRegistry {
-        JsonInvokerRegistry::new(HashMap::from([(
-            "Demo",
-            demo_factory as JsonInvokerFactory,
-        )]))
-    }
-
-    #[test]
-    fn parse_scalar_bool_true() {
-        assert_eq!(parse_scalar("true"), Value::Bool(true));
-        assert_eq!(parse_scalar("TRUE"), Value::Bool(true));
-    }
-
-    #[test]
-    fn parse_scalar_bool_false() {
-        assert_eq!(parse_scalar("false"), Value::Bool(false));
-    }
-
-    #[test]
-    fn parse_scalar_null() {
-        assert_eq!(parse_scalar("null"), Value::Null);
-        assert_eq!(parse_scalar("none"), Value::Null);
-    }
-
-    #[test]
-    fn parse_scalar_integer() {
-        assert_eq!(parse_scalar("42"), Value::Number(42.into()));
-        assert_eq!(parse_scalar("-1"), Value::Number((-1).into()));
-    }
-
-    #[test]
-    fn parse_scalar_string() {
-        assert_eq!(parse_scalar("Alice"), Value::String("Alice".into()));
-    }
-
-    #[test]
-    fn parse_scalar_empty() {
-        assert_eq!(parse_scalar(""), Value::String(String::new()));
-    }
-
-    #[test]
-    fn params_to_json_empty() {
-        let params = HashMap::new();
-        assert_eq!(params_to_json(&params), Value::Null);
-    }
-
-    #[test]
-    fn params_to_json_single() {
-        let mut params = HashMap::new();
-        params.insert("name".into(), "Alice".into());
-        assert_eq!(params_to_json(&params), Value::String("Alice".into()));
-    }
-
-    #[test]
-    fn params_to_json_multiple() {
-        let mut params = HashMap::new();
-        params.insert("name".into(), "Alice".into());
-        params.insert("age".into(), "30".into());
-        let result = params_to_json(&params);
-        assert!(result.is_object());
-        let obj = result.as_object().unwrap();
-        assert_eq!(obj["name"], Value::String("Alice".into()));
-        assert_eq!(obj["age"], Value::Number(30.into()));
-    }
-
-    #[test]
-    fn split_path_two_segments() {
-        assert_eq!(
-            split_path("/DatabaseService/get_user_age"),
-            Some(("DatabaseService".into(), "get_user_age".into()))
-        );
-    }
-
-    #[test]
-    fn split_path_invalid() {
-        assert_eq!(split_path("/"), None);
-        assert_eq!(split_path("/onlyone"), None);
-        assert_eq!(split_path("/a/b/c"), None);
-        assert_eq!(split_path("/a//b"), None);
-    }
-
-    #[test]
-    fn parse_query_string_basic() {
-        let params = parse_query_string("name=Alice&age=30");
-        assert_eq!(params.get("name").map(String::as_str), Some("Alice"));
-        assert_eq!(params.get("age").map(String::as_str), Some("30"));
-    }
-
-    #[test]
-    fn parse_query_string_percent_decoding() {
-        let params = parse_query_string("msg=hello+world%21");
-        assert_eq!(params.get("msg").map(String::as_str), Some("hello world!"));
-    }
-
-    #[test]
-    fn percent_decode_plain() {
-        assert_eq!(percent_decode("hello"), "hello");
-        assert_eq!(percent_decode("hello+world"), "hello world");
-        assert_eq!(percent_decode("a%21b"), "a!b");
-        assert_eq!(percent_decode("%C3%A9"), "é");
-    }
-
-    #[test]
-    fn error_body_carries_the_stable_code() {
-        let body = error_body("E_BUSINESS", "denied");
-        assert_eq!(body["status"], "error");
-        assert_eq!(body["code"], "E_BUSINESS");
-        assert_eq!(body["error"], "denied");
-    }
-
-    #[test]
-    fn parse_json_body_keeps_an_empty_body_as_no_argument() {
-        assert_eq!(
-            parse_json_body("").expect("empty body is valid"),
-            Value::Null
-        );
-        assert_eq!(
-            parse_json_body("  \n").expect("blank body is valid"),
-            Value::Null
-        );
-    }
-
-    #[test]
-    fn parse_json_body_accepts_a_json_value() {
-        assert_eq!(
-            parse_json_body(r#"{"name":"Alice"}"#).expect("valid JSON"),
-            serde_json::json!({ "name": "Alice" })
-        );
-    }
-
-    #[test]
-    fn parse_json_body_reports_invalid_json() {
-        let message = parse_json_body("{not json}").expect_err("invalid JSON must be refused");
-        assert!(message.contains("not valid JSON"), "{message}");
-    }
-
-    #[test]
-    fn introspection_route_recognizes_both_paths_and_a_trailing_slash() {
-        assert!(matches!(
-            introspection_route("/_rpc/services"),
-            Some(IntrospectionRoute::Services)
-        ));
-        assert!(matches!(
-            introspection_route("_rpc/services/"),
-            Some(IntrospectionRoute::Services)
-        ));
-        assert!(matches!(
-            introspection_route("/_rpc/schema"),
-            Some(IntrospectionRoute::Schema)
-        ));
-        assert!(introspection_route("/_rpc/other").is_none());
-        assert!(introspection_route("/Demo/ping").is_none());
-    }
-
-    #[test]
-    fn service_names_are_sorted_without_building_an_invoker() {
-        fn unreachable_factory() -> std::sync::Arc<dyn JsonInvoker> {
-            unreachable!("listing names must not build an invoker")
-        }
-
-        let registry = JsonInvokerRegistry::new(HashMap::from([
-            ("Beta", unreachable_factory as JsonInvokerFactory),
-            ("Alpha", unreachable_factory as JsonInvokerFactory),
-        ]));
-
-        assert_eq!(registry.service_names(), vec!["Alpha", "Beta"]);
-    }
-
-    #[test]
-    fn introspection_filter_parses_a_service_and_a_method() {
-        let filter = introspection_filter("service=Demo&method=ping").expect("valid filter");
-        assert_eq!(filter.service.as_deref(), Some("Demo"));
-        assert_eq!(filter.method.as_deref(), Some("ping"));
-        assert!(!filter.is_empty());
-    }
-
-    #[test]
-    fn introspection_filter_refuses_method_without_service() {
-        let message = introspection_filter("method=ping").expect_err("method alone is ambiguous");
-        assert!(message.contains("requires 'service'"), "{message}");
-    }
-
-    #[test]
-    fn introspection_filter_refuses_empty_values() {
-        assert!(introspection_filter("service=").is_err());
-        assert!(introspection_filter("service=Demo&method=").is_err());
-    }
-
-    #[test]
-    fn introspection_services_lists_the_method_names() {
-        let registry = demo_registry();
-        let body = crate::rt::test_block_on(introspection_services(
-            &registry,
-            &IntrospectionFilter::default(),
-        ))
-        .expect("the full surface is readable");
-
-        assert_eq!(body["protocol"], crate::codegen::PROTOCOL_VERSION);
-        assert_eq!(body["services"][0]["name"], "Demo");
-        assert_eq!(body["services"][0]["methods"][0], "ping");
-    }
-
-    #[test]
-    fn introspection_schema_describes_arguments_and_flags() {
-        let registry = demo_registry();
-        let body = crate::rt::test_block_on(introspection_schema(
-            &registry,
-            &IntrospectionFilter::default(),
-        ))
-        .expect("the full surface is readable");
-        let method = &body["services"][0]["methods"][0];
-
-        assert_eq!(method["name"], "ping");
-        assert_eq!(method["args"][0]["name"], "name");
-        assert_eq!(method["args"][0]["type"], "String");
-        assert_eq!(method["returns"]["ok"], "bool");
-        assert_eq!(method["returns"]["error"], "String");
-        assert_eq!(method["oneway"], false);
-        assert_eq!(method["streaming"], true);
-    }
-
-    #[test]
-    fn a_filtered_services_query_returns_the_schema_shape() {
-        let registry = demo_registry();
-        let filter = introspection_filter("service=Demo&method=ping").expect("valid filter");
-        let body = crate::rt::test_block_on(introspection_services(&registry, &filter))
-            .expect("known service and method");
-
-        assert_eq!(body["services"][0]["name"], "Demo");
-        assert_eq!(body["services"][0]["methods"][0]["name"], "ping");
-        assert_eq!(
-            body["services"][0]["methods"][0]["args"][0]["type"],
-            "String"
-        );
-    }
-
-    #[test]
-    fn an_unknown_service_is_reported() {
-        let registry = demo_registry();
-        let filter = introspection_filter("service=Missing").expect("valid filter");
-        let failure = crate::rt::test_block_on(introspection_schema(&registry, &filter))
-            .expect_err("unknown service");
-
-        assert_eq!(failure.status, 404);
-        assert_eq!(failure.code, "E_UNKNOWN_SERVICE");
-        assert!(failure.message.contains("Missing"), "{}", failure.message);
-    }
-
-    #[test]
-    fn an_unknown_method_is_reported() {
-        let registry = demo_registry();
-        let filter = introspection_filter("service=Demo&method=missing").expect("valid filter");
-        let failure = crate::rt::test_block_on(introspection_schema(&registry, &filter))
-            .expect_err("unknown method");
-
-        assert_eq!(failure.status, 404);
-        assert_eq!(failure.code, "E_UNKNOWN_METHOD");
-        assert!(failure.message.contains("missing"), "{}", failure.message);
-    }
-
-    #[test]
-    fn the_default_configuration_reproduces_the_historical_gateway() {
-        let config = HttpGatewayConfig::new();
-
-        assert_eq!(config.bind_address(), IpAddr::V4(Ipv4Addr::LOCALHOST));
-        assert_eq!(
-            config.origin,
-            OriginPolicy::AllowDomains(vec![allowed_origin_domain()])
-        );
-        assert_eq!(config.introspection, Introspection::Enabled);
-        assert_eq!(config.unmatched, Unmatched::NotFound);
-    }
-
-    #[test]
-    fn the_builder_overrides_every_field() {
-        let config = HttpGatewayConfig::new()
-            .with_bind_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
-            .with_origin_policy(OriginPolicy::AllowAny)
-            .with_introspection(Introspection::Disabled)
-            .with_unmatched(Unmatched::Decline);
-
-        assert_eq!(config.bind_address(), IpAddr::V4(Ipv4Addr::UNSPECIFIED));
-        assert_eq!(config.origin, OriginPolicy::AllowAny);
-        assert_eq!(config.introspection, Introspection::Disabled);
-        assert_eq!(config.unmatched, Unmatched::Decline);
-        assert_eq!(HttpGatewayConfig::default(), HttpGatewayConfig::new());
-    }
-
-    #[test]
-    fn an_origin_allowlist_matches_the_domain_and_its_subdomains() {
-        let domains = vec!["example.com".to_string()];
-
-        assert!(is_origin_allowed("https://example.com", &domains));
-        assert!(is_origin_allowed("http://app.example.com:8080", &domains));
-        assert!(is_origin_allowed("example.com", &domains));
-        assert!(!is_origin_allowed("https://evil-example.com", &domains));
-        assert!(!is_origin_allowed(
-            "https://example.com.evil.test",
-            &domains
-        ));
-    }
-
-    #[test]
-    fn an_empty_allowlist_refuses_every_origin() {
-        assert!(!is_origin_allowed("https://example.com", &[]));
-    }
-
-    #[test]
-    fn the_origin_rejection_follows_the_configured_policy() {
-        let allowlist = HttpGatewayConfig::new()
-            .with_origin_policy(OriginPolicy::AllowDomains(vec!["example.com".to_string()]));
-        let gateway = HttpGateway {
-            registry: demo_registry(),
-            config: allowlist,
-        };
-        let message = gateway
-            .origin_rejection("https://evil.test")
-            .expect("a foreign origin is refused");
-        assert!(message.contains("example.com"), "{message}");
-
-        let any = HttpGateway {
-            registry: demo_registry(),
-            config: HttpGatewayConfig::new().with_origin_policy(OriginPolicy::AllowAny),
-        };
-        assert!(any.origin_rejection("https://evil.test").is_none());
-
-        let disabled = HttpGateway {
-            registry: demo_registry(),
-            config: HttpGatewayConfig::new().with_origin_policy(OriginPolicy::Disabled),
-        };
-        assert!(disabled.origin_rejection("https://evil.test").is_none());
-    }
-
-    #[test]
-    fn declining_claims_only_the_served_paths() {
-        let gateway = HttpGateway {
-            registry: demo_registry(),
-            config: HttpGatewayConfig::new().with_unmatched(Unmatched::Decline),
-        };
-        let is_claimed = |path: &str| crate::rt::test_block_on(gateway.is_claimed(path));
-
-        assert!(is_claimed("/_rpc/services"));
-        assert!(is_claimed("/Demo/ping"));
-        assert!(!is_claimed("/Demo/missing"));
-        assert!(!is_claimed("/Missing/ping"));
-        assert!(!is_claimed("/health"));
-    }
-
-    #[test]
-    fn disabling_introspection_makes_its_routes_unclaimed() {
-        let gateway = HttpGateway {
-            registry: demo_registry(),
-            config: HttpGatewayConfig::new().with_introspection(Introspection::Disabled),
-        };
-
-        assert!(!crate::rt::test_block_on(
-            gateway.is_claimed("/_rpc/services")
-        ));
-        assert!(crate::rt::test_block_on(gateway.is_claimed("/Demo/ping")));
-    }
 }

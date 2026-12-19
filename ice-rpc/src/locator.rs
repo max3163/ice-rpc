@@ -7,6 +7,7 @@
 use std::any::Any;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_lock::RwLock;
 
@@ -33,6 +34,10 @@ pub struct ServiceLocator {
     /// (Providers). Only these are initialized by
     /// [`initialize_all`](Self::initialize_all).
     entries: RwLock<HashMap<&'static str, ServiceEntry>>,
+    /// Number of entries in `entries`, kept in step with the map under its
+    /// write guard so [`service_count`](Self::service_count) never has to take
+    /// the lock and never mistakes contention for an empty registry.
+    count: AtomicUsize,
     /// Cache of Consumer proxies instantiated lazily via
     /// [`get`](Self::get).
     lazy_cache: RwLock<HashMap<&'static str, Arc<dyn Any + Send + Sync>>>,
@@ -55,6 +60,7 @@ impl ServiceLocator {
         static INSTANCE: Global<ServiceLocator> = Global::new();
         INSTANCE.get_or_init(|| Self {
             entries: RwLock::new(HashMap::new()),
+            count: AtomicUsize::new(0),
             lazy_cache: RwLock::new(HashMap::new()),
             #[cfg(feature = "json")]
             json_cache: RwLock::new(HashMap::new()),
@@ -74,6 +80,7 @@ impl ServiceLocator {
     pub(crate) fn new_for_test() -> Self {
         Self {
             entries: RwLock::new(HashMap::new()),
+            count: AtomicUsize::new(0),
             lazy_cache: RwLock::new(HashMap::new()),
             #[cfg(feature = "json")]
             json_cache: RwLock::new(HashMap::new()),
@@ -84,8 +91,13 @@ impl ServiceLocator {
     }
 
     /// Returns the number of currently registered services.
-    pub fn service_count(&self) -> u8 {
-        self.entries.try_read().map(|e| e.len() as u8).unwrap_or(0)
+    ///
+    /// Reads a counter maintained alongside the registry: it is lock-free and
+    /// always exact, so a concurrent registration can never be misread as an
+    /// empty registry. A re-registration under an existing name replaces the
+    /// entry and leaves the count unchanged.
+    pub fn service_count(&self) -> usize {
+        self.count.load(Ordering::Acquire)
     }
 
     /// Returns the logical names of all the registered local services.
@@ -405,9 +417,8 @@ impl ServiceLocator {
         let instance = service.clone() as Arc<dyn Any + Send + Sync>;
         let init = service.clone() as Arc<dyn ServiceInit>;
         let lifecycle = service as Arc<dyn ServiceLifecycle>;
-        self.entries
-            .write()
-            .await
+        let mut entries = self.entries.write().await;
+        let replaced = entries
             .insert(
                 name,
                 ServiceEntry {
@@ -416,7 +427,14 @@ impl ServiceLocator {
                     init,
                 },
             )
-            .is_some()
+            .is_some();
+        if !replaced {
+            // Updated under the write guard so the count follows the map's
+            // mutations in order; Release pairs with the Acquire load.
+            self.count.fetch_add(1, Ordering::Release);
+        }
+        drop(entries);
+        replaced
     }
 
     /// Initializes all the registered services, **in dependency order**.

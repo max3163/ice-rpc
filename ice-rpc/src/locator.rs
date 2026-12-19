@@ -549,6 +549,11 @@ impl ServiceLocator {
     /// A local `init()` failure is reported immediately as
     /// [`ReadinessError::Failed`], without waiting for the deadline.
     ///
+    /// The backoff awaits the execution facade's timer (`rt::sleep`), so under
+    /// the `tokio` facade the call must run inside a tokio runtime, like any
+    /// timer-based API of the facade. [`Self::wait_until_ready_blocking`] is the
+    /// twin that needs no runtime.
+    ///
     /// # Errors
     ///
     /// - [`ReadinessError::UnknownService`]: no view of `T` is linked here;
@@ -1146,8 +1151,11 @@ mod tests {
         let mock = ReadyMock::new(ServiceState::Ready);
         pollster::block_on(locator.register(mock));
 
+        // `test_block_on`, not `pollster::block_on`: the readiness backoff sleeps
+        // through `rt::sleep`, which under the `tokio` facade needs an active
+        // runtime — exactly what the test helper supplies.
         let state =
-            pollster::block_on(locator.wait_until_ready::<ReadyMock>(Duration::from_millis(50)))
+            crate::rt::test_block_on(locator.wait_until_ready::<ReadyMock>(Duration::from_millis(50)))
                 .expect("the probe already reports a ready state");
         assert_eq!(state, ServiceState::Ready);
     }
@@ -1159,7 +1167,7 @@ mod tests {
         pollster::block_on(locator.register(mock));
 
         let error =
-            pollster::block_on(locator.wait_until_ready::<ReadyMock>(Duration::from_millis(20)))
+            crate::rt::test_block_on(locator.wait_until_ready::<ReadyMock>(Duration::from_millis(20)))
                 .expect_err("nothing makes the mock ready");
         assert!(
             matches!(
@@ -1179,7 +1187,7 @@ mod tests {
         let mock = ReadyMock::new(ServiceState::Registered);
         pollster::block_on(locator.register(mock));
 
-        let error = pollster::block_on(locator.wait_until_ready::<ReadyMock>(Duration::ZERO))
+        let error = crate::rt::test_block_on(locator.wait_until_ready::<ReadyMock>(Duration::ZERO))
             .expect_err("a zero timeout never waits");
         assert!(
             matches!(
@@ -1202,7 +1210,7 @@ mod tests {
 
         let start = Instant::now();
         let error =
-            pollster::block_on(locator.wait_until_ready::<ReadyMock>(Duration::from_secs(30)))
+            crate::rt::test_block_on(locator.wait_until_ready::<ReadyMock>(Duration::from_secs(30)))
                 .expect_err("a failed init is deterministic");
         assert!(
             matches!(
@@ -1225,7 +1233,7 @@ mod tests {
         let locator = ServiceLocator::new_for_test();
         pollster::block_on(locator.register(Arc::new(NamesakeProvider(MockState::default()))));
 
-        let error = pollster::block_on(
+        let error = crate::rt::test_block_on(
             locator.wait_until_ready::<NamesakeConsumer>(Duration::from_millis(10)),
         )
         .expect_err("the registered name belongs to another type");

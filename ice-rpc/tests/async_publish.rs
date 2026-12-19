@@ -18,7 +18,10 @@ use std::time::{Duration, Instant};
 
 use ice_rpc::RpcError;
 use ice_rpc::codegen::{ServiceRef, futures_lite, global_cancel_token, serialize_and_call_async};
-use ice_rpc::rt::block_on;
+// `test_block_on`, not `block_on`: the provider wait sleeps through `rt::sleep`,
+// which under the `tokio` facade needs an active runtime — exactly what the test
+// helper supplies.
+use ice_rpc::rt::test_block_on;
 
 /// The provider wait this test gives the call: short enough to keep the suite
 /// fast, long enough that a blocking poll would be visible.
@@ -55,7 +58,7 @@ fn a_call_never_waits_for_its_provider_inside_a_poll() {
     // One poll must yield. A blocking implementation would stay here for the whole
     // deadline and come back `Ready` with a transport error instead.
     let mut call = Box::pin(call_with_no_provider(&channel));
-    let first = block_on(futures_lite::future::poll_once(call.as_mut()));
+    let first = test_block_on(futures_lite::future::poll_once(call.as_mut()));
     assert!(
         first.is_none(),
         "the first poll waited for the provider instead of yielding"
@@ -67,7 +70,7 @@ fn a_call_never_waits_for_its_provider_inside_a_poll() {
     // The wait still happens, with the deadline and the error the blocking path
     // documents — offloading it may not change what the caller sees.
     let started = Instant::now();
-    let outcome = block_on(call_with_no_provider(&channel));
+    let outcome = test_block_on(call_with_no_provider(&channel));
     let elapsed = started.elapsed();
 
     let message = match outcome {

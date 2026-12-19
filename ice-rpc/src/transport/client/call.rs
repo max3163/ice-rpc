@@ -25,8 +25,8 @@ use ice_rpc_rx::CleanupAction;
 use super::dispatch::{ResponseHandler, publish_cancel, release_handler};
 use super::outgoing_trace;
 use super::ports::{
-    ConsumerPorts, provider_wait_timeout, try_consumer_ports, wait_for_consumer_ports_async,
-    wait_for_consumer_ports_blocking,
+    ConsumerPorts, probe_consumer_ports, provider_wait_timeout, try_consumer_ports,
+    wait_for_consumer_ports_async, wait_for_consumer_ports_blocking,
 };
 
 /// Shared state of one in-flight call.
@@ -237,7 +237,9 @@ where
 ///
 /// The caller computes the provider-wait deadline once, before waiting for the
 /// provider channel, so the channel wait and the subscriber wait share the same
-/// total budget.
+/// total budget. The initial probe and the one-time iceoryx2 node bootstrap are
+/// outside that budget: it covers waiting for the provider, not reaching the bus
+/// the first time.
 fn register_call<T, E>(
     service: ServiceRef,
     method_id: impl MethodId,
@@ -327,8 +329,14 @@ where
     for<'a> <WireEvent<T, E> as rkyv::Archive>::Archived:
         rkyv::bytecheck::CheckBytes<rkyv::api::high::HighValidator<'a, rkyv::rancor::Error>>,
 {
+    // The first probe may bootstrap the process-wide iceoryx2 node: blocking
+    // work paid once per process, not part of the provider-wait budget.
+    let first_probe = probe_consumer_ports(channel)?;
     let deadline = Instant::now() + provider_wait_timeout();
-    let ports = wait_for_consumer_ports_blocking(channel, deadline)?;
+    let ports = match first_probe {
+        Some(ports) => ports,
+        None => wait_for_consumer_ports_blocking(channel, deadline)?,
+    };
     let pending = register_call::<T, E>(service, method_id, ports, deadline)?;
     match publish_until_deadline(
         &pending.ports.publisher,
@@ -533,11 +541,17 @@ where
             >,
         >,
 {
+    // The first probe may bootstrap the process-wide iceoryx2 node and open the
+    // channel's services: blocking work paid once per process, not part of the
+    // provider-wait budget. The budget starts after it so a cold node cannot
+    // expire the deadline before the first suspension point, which would
+    // complete the future on its first poll.
+    let first_probe = probe_consumer_ports(channel)?;
     let deadline = Instant::now() + provider_wait_timeout();
 
     // Fast path: the provider channel exists, so the scratch completes before
     // the first suspension point and the first attempt happens inline.
-    if let Some(ports) = try_consumer_ports(channel)? {
+    if let Some(ports) = first_probe {
         let prepared: Result<AttemptedCall<T, E>, RpcError> =
             REQUEST_SCRATCH.with(|cell| -> Result<AttemptedCall<T, E>, RpcError> {
                 let mut buffer = cell.take().unwrap_or_else(|| {

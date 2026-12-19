@@ -219,6 +219,22 @@ pub(super) fn try_consumer_ports(channel: &str) -> Result<Option<Arc<ConsumerPor
     Ok(Some(ports))
 }
 
+/// One probe of `channel`'s ports, folding a transient open failure into
+/// "not ready yet".
+///
+/// The wait loops retry a retryable open failure until their deadline, so a
+/// caller that probes once before starting its budget treats it the same way:
+/// a transient failure means the provider's channel is not there yet, not that
+/// the call failed. A non-retryable failure, such as a manifest mismatch, still
+/// returns at once.
+pub(super) fn probe_consumer_ports(channel: &str) -> Result<Option<Arc<ConsumerPorts>>, RpcError> {
+    match try_consumer_ports(channel) {
+        Ok(ports) => Ok(ports),
+        Err(error) if error.is_retryable() => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 /// Waits for the provider to create the response service of `channel`.
 ///
 /// Blocks the calling thread until `deadline`; a retryable open failure is
@@ -228,11 +244,8 @@ pub(super) fn wait_for_consumer_ports_blocking(
     deadline: Instant,
 ) -> Result<Arc<ConsumerPorts>, RpcError> {
     loop {
-        match try_consumer_ports(channel) {
-            Ok(Some(ports)) => return Ok(ports),
-            Ok(None) => {}
-            Err(error) if error.is_retryable() => {}
-            Err(error) => return Err(error),
+        if let Some(ports) = probe_consumer_ports(channel)? {
+            return Ok(ports);
         }
         let now = Instant::now();
         if now >= deadline {
@@ -250,11 +263,8 @@ pub(super) async fn wait_for_consumer_ports_async(
     channel: &str,
     deadline: Instant,
 ) -> Result<Arc<ConsumerPorts>, RpcError> {
-    match try_consumer_ports(channel) {
-        Ok(Some(ports)) => return Ok(ports),
-        Ok(None) => {}
-        Err(error) if error.is_retryable() => {}
-        Err(error) => return Err(error),
+    if let Some(ports) = probe_consumer_ports(channel)? {
+        return Ok(ports);
     }
     wait_ports_with_timer(channel, deadline).await
 }
@@ -280,11 +290,8 @@ async fn wait_ports_with_timer(
             return Err(RpcError::Cancelled);
         }
         crate::rt::sleep(PUBLISH_RETRY_SLEEP.min(deadline - now)).await;
-        match try_consumer_ports(channel) {
-            Ok(Some(ports)) => return Ok(ports),
-            Ok(None) => {}
-            Err(error) if error.is_retryable() => {}
-            Err(error) => return Err(error),
+        if let Some(ports) = probe_consumer_ports(channel)? {
+            return Ok(ports);
         }
     }
 }

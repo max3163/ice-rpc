@@ -56,7 +56,7 @@ fn connection_state_refuses_a_topic_that_was_not_joined() {
 }
 
 #[test]
-fn cancelling_one_call_does_not_cancel_its_neighbours() {
+fn cancellation_is_scoped_to_the_call_or_topic() {
     let state = ConnectionState::new(2, 32);
     state.join("Database").expect("the topic is joined");
     let first = state
@@ -69,10 +69,7 @@ fn cancelling_one_call_does_not_cancel_its_neighbours() {
     state.cancel("Database", "a");
     assert!(first.is_cancelled());
     assert!(!second.is_cancelled());
-}
 
-#[test]
-fn leaving_a_topic_only_cancels_that_topic() {
     let state = ConnectionState::new(2, 32);
     state
         .join("Database")
@@ -93,7 +90,7 @@ fn leaving_a_topic_only_cancels_that_topic() {
 }
 
 #[test]
-fn rejoining_a_topic_cancels_its_previous_calls() {
+fn rejoining_or_shutting_down_cancels_previous_calls() {
     let state = ConnectionState::new(2, 32);
     state.join("Database").expect("the topic is joined");
     let previous = state
@@ -105,10 +102,7 @@ fn rejoining_a_topic_cancels_its_previous_calls() {
         .expect("the re-join resets the topic");
     assert!(previous.is_cancelled());
     assert!(state.admit("Database", "a").is_ok(), "the table was reset");
-}
 
-#[test]
-fn shutdown_cancels_every_call_of_every_topic() {
     let state = ConnectionState::new(2, 32);
     state
         .join("Database")

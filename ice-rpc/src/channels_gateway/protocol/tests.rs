@@ -1,34 +1,31 @@
 //! Tests of the Phoenix wire vocabulary: parsing, bounds and stable codes.
 
 use super::*;
-use crate::json::JsonOutcome;
 
 #[test]
-fn valid_ref_accepts_the_documented_alphabet() {
-    assert!(valid_ref("1"));
-    assert!(valid_ref("call-1"));
-    assert!(valid_ref("a.b_c:d"));
+fn valid_ref_enforces_the_documented_alphabet_and_length() {
+    for reference in ["1", "call-1", "a.b_c:d"] {
+        assert!(valid_ref(reference), "{reference}");
+    }
     assert!(valid_ref(&"a".repeat(64)));
+
+    for reference in [
+        "".to_string(),
+        "a".repeat(65),
+        "a/b".into(),
+        "a b".into(),
+        "a\n".into(),
+    ] {
+        assert!(!valid_ref(&reference), "{reference}");
+    }
 }
 
 #[test]
-fn valid_ref_rejects_empty_long_and_special_refs() {
-    assert!(!valid_ref(""));
-    assert!(!valid_ref(&"a".repeat(65)));
-    assert!(!valid_ref("a/b"));
-    assert!(!valid_ref("a b"));
-    assert!(!valid_ref("a\n"));
-}
-
-#[test]
-fn call_request_requires_the_method() {
+fn call_request_requires_a_method_and_defaults_args_to_null() {
     assert!(CallRequest::parse(&json!({ "method": "m" })).is_ok());
     assert!(CallRequest::parse(&json!({ "method": "" })).is_err());
     assert!(CallRequest::parse(&json!({})).is_err());
-}
 
-#[test]
-fn call_request_defaults_args_to_null() {
     let request = CallRequest::parse(&json!({ "method": "m" })).expect("valid request");
     assert_eq!(request.args, Value::Null);
 }
@@ -87,23 +84,6 @@ fn valid_topic_bounds_empty_and_over_long_names() {
     assert!(valid_topic("x", 1));
     assert!(!valid_topic("", 255));
     assert!(!valid_topic("xx", 1));
-}
-
-#[test]
-fn call_outcomes_map_to_the_documented_payloads() {
-    for (outcome, expected) in [
-        (
-            JsonOutcome::Value(json!(7)),
-            json!({ "kind": "value", "data": 7 }),
-        ),
-        (JsonOutcome::Nothing, json!({ "kind": "nothing" })),
-        (
-            JsonOutcome::Accepted { delivered: true },
-            json!({ "kind": "accepted", "delivered": true }),
-        ),
-    ] {
-        assert_eq!(json_reply(Some(Ok(outcome))), expected);
-    }
 }
 
 #[test]

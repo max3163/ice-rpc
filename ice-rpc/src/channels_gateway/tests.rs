@@ -13,33 +13,24 @@ fn websocket_path_appends_the_phoenix_suffix() {
 }
 
 #[test]
-fn the_default_bind_address_is_loopback() {
+fn bind_address_defaults_to_loopback_and_is_configurable() {
     assert_eq!(
         ChannelsGatewayConfig::new().bind_address(),
         IpAddr::V4(Ipv4Addr::LOCALHOST)
     );
-}
-
-#[test]
-fn with_bind_address_overrides_the_default() {
     let config = ChannelsGatewayConfig::new().with_bind_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
-
     assert_eq!(config.bind_address(), IpAddr::V4(Ipv4Addr::UNSPECIFIED));
 }
 
 #[test]
-fn the_config_defaults_disable_the_fallback() {
+fn config_defaults_and_fallback_builder_are_stable() {
     let config = ChannelsGatewayConfig::new();
     assert!(config.fallback.is_none());
     assert_eq!(config.max_channels_per_connection, 32);
     assert_eq!(config.max_topic_len, 255);
-}
 
-#[test]
-fn with_fallback_records_the_target() {
     let fallback = ChannelsFallback::new("UnmatchedService", "handle");
-    let config = ChannelsGatewayConfig::new().with_fallback(fallback.clone());
-
+    let config = config.with_fallback(fallback.clone());
     assert_eq!(config.fallback.as_ref(), Some(&fallback));
     assert_eq!(fallback.service(), "UnmatchedService");
     assert_eq!(fallback.method(), "handle");

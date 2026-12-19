@@ -147,9 +147,7 @@ pub(super) async fn reply_unary(client: &ChannelClient, event: &ChannelEvent, re
         Ok(outcome) => client.reply_ok(event, &json_reply(Some(Ok(outcome)))).await,
         Err(error) => {
             let (kind, message) = map_call_error(&error);
-            client
-                .reject(event, &json!({ "kind": kind, "message": message }))
-                .await;
+            reject_call(client, event, kind, message).await;
         }
     }
 }

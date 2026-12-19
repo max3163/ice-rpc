@@ -11,15 +11,16 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 - **locator:** Add typed service readiness probe and bounded wait
 - **readiness:** Publish the channel manifest in iceoryx2 service attributes
 
+### Changed
+
+- **codegen:** Unify channel config and macro codegen
+- **runtime:** Split HTTP, locator and JSON modules
+- **channels:** Deduplicate routing and test suites
+
 ### Documentation
 
 - **readme:** Extract architecture details and condense readme
-
-### Internal
-
-- **macros:** Split payload and service expansions, unify codegen inputs and channel declaration
-- **transport:** Replace the three channel registries with a single `ChannelConfig` registry
-- **runtime:** Remove duplicated gateway and locator paths and consolidate redundant tests
+- Refresh module map and changelog
 
 ### Fixed
 

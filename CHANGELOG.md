@@ -20,6 +20,7 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 - **locator:** Make service_count lock-free and exact
 - **locator:** Give the tokio facade a runtime in the readiness wait tests
 - **rx:** Drop the nightly-only lints.cargo table from the manifest
+- **transport:** Start the provider-wait budget after the initial channel probe
 
 ## [0.5.6] - 2026-12-18
 

@@ -15,6 +15,12 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 - **readme:** Extract architecture details and condense readme
 
+### Internal
+
+- **macros:** Split payload and service expansions, unify codegen inputs and channel declaration
+- **transport:** Replace the three channel registries with a single `ChannelConfig` registry
+- **runtime:** Remove duplicated gateway and locator paths and consolidate redundant tests
+
 ### Fixed
 
 - **locator:** Make service_count lock-free and exact

@@ -191,7 +191,7 @@ sequenceDiagram
 | Encode                 | **no copy**, but serialization    | `rkyv` walks the value into a reusable `AlignedVec` with `to_bytes_in`. A request uses the **thread-local** [`REQUEST_SCRATCH`](../ice-rpc/src/transport/client/call.rs:291) — one allocation per thread, reused by every later call; a response uses the scratch [`observable_to_responses`](../ice-rpc/src/transport/bridge.rs:160) owns — one allocation per response stream |
 | Publish                | **one copy of the whole payload** | [`try_publish`](../ice-rpc/src/transport/publish.rs:96) loans a sample and `write_from_slice`s the archive into it: this is where the bytes enter shared memory. The `RpcHeader` rides in the sample's `user_header`                                                                                                                                   |
 | Deliver on the bus     | none                              | iceoryx2 makes the sample visible to its subscribers; the consumer receives a pointer to it                                                                                                                                                                                                                                                            |
-| Decode                 | **none of the raw bytes**         | [`decode_aligned`](../ice-rpc/src/transport/mod.rs:203) sees a 16-byte-aligned payload and calls `rkyv::from_bytes` **on the sample**; the provider decodes a request straight from the received slice                                                                                                                                                 |
+| Decode                 | **none of the raw bytes**         | [`decode_aligned`](../ice-rpc/src/transport/wire.rs:91) sees a 16-byte-aligned payload and calls `rkyv::from_bytes` **on the sample**; the provider decodes a request straight from the received slice                                                                                                                                                  |
 | Materialise            | **no copy**, but deserialization  | `from_bytes` validates in place and deserializes into an owned `T`: one allocation per variable field — a `malloc`, not a copy of the payload                                                                                                                                                                                                          |
 | Decode, unaligned only | one copy                          | the fallback: a payload built by hand, or a buffer read outside the transport, is first copied into a 16-byte-aligned `AlignedVec`. The transport never takes that path itself                                                                                                                                                                         |
 
@@ -257,7 +257,7 @@ sequenceDiagram
 
 ### Topological sort
 
-[`ServiceLocator::initialize_all()`](../ice-rpc/src/locator.rs:139) sorts the
+[`ServiceLocator::initialize_all()`](../ice-rpc/src/locator.rs:447) sorts the
 services by the dependencies declared via
 [`ServiceInit::dependencies()`](../ice-rpc/src/service_traits.rs:86) (Kahn's
 algorithm):
@@ -427,7 +427,10 @@ ice-rpc/                        ← main crate (library + runtime)
 ├── transport/                  ← pub/sub transport: one request and one response
 │   │                             channel per channel (group of services), correlated
 │   │                             by the 8-byte id of the zero-copy header
-│   ├── mod.rs                  ← aliases, shared node, rkyv decode, orphan sweep
+│   ├── mod.rs                  ← aliases and re-exports of node, wire and channel config
+│   ├── node.rs                 ← shared node, orphan sweep and cleanup
+│   ├── wire.rs                 ← rkyv wire encoding and aligned decoding
+│   ├── channel_config.rs       ← ChannelConfig, AllocationPolicy, declare_channel
 │   ├── tuning.rs               ← protocol invariants + runtime tuning constants
 │   ├── open.rs                 ← service opening + mismatch / stale-state diagnosis
 │   ├── notify.rs               ← coalesced wake-up notifications
@@ -449,6 +452,7 @@ ice-rpc/                        ← main crate (library + runtime)
 ├── types/                      ← RpcHeader, WireEvent, CallContext, NodeId, consts
 ├── monitor.rs                  ← ServiceDecoder, Decoders::linked (link-time registry)
 ├── http_gateway.rs / http.rs   ← HTTP REST gateway (trillium) + composition surface
+├── http_gateway/               ← CORS, introspection and query/JSON parsing
 ├── channels_gateway/           ← Phoenix Channels gateway
 ├── gateway_registry.rs         ← lazy name → JSON view, shared by both gateways
 ├── locator.rs                  ← ServiceLocator (register/get + topological order)
@@ -461,9 +465,10 @@ ice-rpc/                        ← main crate (library + runtime)
 └── json.rs                     ← the JSON contract: caller side + host side
 
 ice-rpc-macros/                 ← procedural macros
-├── lib.rs                      ← #[service], #[ice_rpc::main] and #[ice_rpc::payload]
+├── lib.rs                      ← #[service], #[ice_rpc::main] and #[ice_rpc::payload] façade
+├── payload.rs / service.rs     ← macro expansions and their tests
 ├── entry.rs / features.rs / model.rs / hash.rs
-└── codegen/                    ← helpers, server, proxy, lifecycle, decoder, json
+└── codegen/                    ← helpers, server, proxy, lifecycle, decoder, json, channel
 
 ice-rpc-monitor/                ← out-of-band observer (library + CLI), read-only
 ├── collector.rs / correlate.rs / liveness.rs / loss.rs

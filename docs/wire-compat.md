@@ -339,7 +339,7 @@ it wholesale: only the `iox2_*` entries belong to iceoryx2, and only when nothin
 is running.
 
 A provider start does exactly that, once, before it creates anything:
-[`sweep_orphan_shm_markers`](../ice-rpc/src/transport/mod.rs) enumerates the
+[`sweep_orphan_shm_markers`](../ice-rpc/src/transport/node.rs:107) enumerates the
 markers through `SharedMemory::list()` and asks `SharedMemory::does_exist()` for
 each name. On Windows that call **is** the test — opening a name whose mapping is
 gone unlinks its marker as a side effect — so a live segment is left untouched and

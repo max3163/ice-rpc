@@ -9,6 +9,7 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 ### Added
 
 - **locator:** Add typed service readiness probe and bounded wait
+- **readiness:** Publish the channel manifest in iceoryx2 service attributes
 
 ### Documentation
 
@@ -17,6 +18,8 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 ### Fixed
 
 - **locator:** Make service_count lock-free and exact
+- **locator:** Give the tokio facade a runtime in the readiness wait tests
+- **rx:** Drop the nightly-only lints.cargo table from the manifest
 
 ## [0.5.6] - 2026-12-18
 

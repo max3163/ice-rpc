@@ -10,6 +10,10 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 - **readme:** Extract architecture details and condense readme
 
+### Fixed
+
+- **locator:** Make service_count lock-free and exact
+
 ## [0.5.6] - 2026-12-18
 
 ### Added

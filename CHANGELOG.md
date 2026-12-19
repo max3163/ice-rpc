@@ -6,6 +6,10 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ## [Unreleased]
 
+### Added
+
+- **locator:** Add typed service readiness probe and bounded wait
+
 ### Documentation
 
 - **readme:** Extract architecture details and condense readme

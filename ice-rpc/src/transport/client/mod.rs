@@ -19,6 +19,7 @@ pub use call::{
     native_call, send_one_way, serialize_and_call, serialize_and_call_async,
     serialize_and_send_one_way,
 };
+pub(crate) use ports::{ChannelProbe, probe_channel};
 pub(in crate::transport) use ports::{cached_provider_connected, release_consumer_ports};
 
 /// Trace to send on a call emitted from this thread.

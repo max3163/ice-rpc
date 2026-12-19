@@ -17,9 +17,11 @@ use crate::types::{RpcError, RpcHeader};
 
 mod bridge;
 mod client;
+pub(crate) use client::{ChannelProbe, probe_channel};
 // The provider-side JSON handler: one copy per binary, shared by every service.
 #[cfg(feature = "json")]
 mod json_host;
+mod manifest;
 mod monitor;
 // The provider-side native handler, shared by every service.
 mod native_host;

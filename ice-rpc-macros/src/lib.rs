@@ -345,6 +345,7 @@ fn expand_service_with(
         proxy_name,
         mode_name,
         logical_name_lit: &logical_name_lit,
+        service_version,
         group: &group,
         max_slice_len: &max_slice_len,
         max_loaned_samples: &max_loaned_samples,

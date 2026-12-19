@@ -11,6 +11,8 @@ pub struct LifecycleGenInput<'a> {
     pub proxy_name: &'a Ident,
     pub mode_name: &'a Ident,
     pub logical_name_lit: &'a str,
+    /// Interface version declared by `#[service(..., version = N)]`.
+    pub service_version: u16,
     /// Channel the service is registered on (the `group` of `#[service]`), as
     /// tokens: a literal or a path to a shared constant.
     pub group: &'a TokenStream,
@@ -41,6 +43,7 @@ pub fn gen_lifecycle(input: &LifecycleGenInput<'_>) -> TokenStream {
         proxy_name,
         mode_name,
         logical_name_lit,
+        service_version,
         group,
         max_slice_len,
         max_loaned_samples,
@@ -107,6 +110,9 @@ pub fn gen_lifecycle(input: &LifecycleGenInput<'_>) -> TokenStream {
     } else {
         quote! {}
     };
+    let consumer_readiness_call = quote! {
+        ice_rpc::codegen::consumer_readiness(#group, #logical_name_lit, #service_version)
+    };
 
     quote! {
         #[ice_rpc::codegen::async_trait::async_trait]
@@ -172,7 +178,7 @@ pub fn gen_lifecycle(input: &LifecycleGenInput<'_>) -> TokenStream {
                     #mode_name::Provider { server_started, .. } => {
                         ice_rpc::codegen::provider_readiness(*server_started, #group)
                     }
-                    #mode_name::Consumer => ice_rpc::codegen::consumer_readiness(#group),
+                    #mode_name::Consumer => #consumer_readiness_call,
                     #readiness_json_arm
                 }
             }

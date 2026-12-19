@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use iceoryx2::prelude::PortFactory;
 
@@ -11,11 +11,12 @@ use crate::global::{Locked, RwLocked};
 use crate::sync::lock;
 use crate::types::RpcError;
 
+use super::super::manifest::ChannelManifest;
 use super::super::notify::Coalescer;
-use super::super::open::{OpenMode, open_event_service, open_service, retry_open};
+use super::super::open::{open_existing_event_service, open_existing_service};
 use super::super::{
     IoxEvent, IoxListener, IoxNotifier, IoxPubSub, IoxPublisher, IoxSubscriber,
-    OPEN_RETRY_ATTEMPTS, PROVIDER_WAIT_DEFAULT, REQUEST_NOTIFY_SUFFIX, REQUEST_SUFFIX,
+    PROVIDER_WAIT_DEFAULT, PUBLISH_RETRY_SLEEP, REQUEST_NOTIFY_SUFFIX, REQUEST_SUFFIX,
     RESPONSE_NOTIFY_SUFFIX, RESPONSE_SUFFIX, shared_node, transport_error,
 };
 use super::dispatch::{HandlerMap, spawn_response_dispatcher};
@@ -35,6 +36,8 @@ pub(super) struct ConsumerPorts {
     /// is connected — and reading it costs one atomic load, where opening the
     /// service costs a file open plus a deserialization.
     response_service: IoxPubSub,
+    /// Manifest read from the response service when these ports were opened.
+    manifest: ChannelManifest,
     _request_notify: IoxEvent,
     _response_notify: IoxEvent,
     /// Receives the responses of every call of the channel.
@@ -131,19 +134,67 @@ pub(super) fn provider_wait_timeout() -> Duration {
         .unwrap_or(PROVIDER_WAIT_DEFAULT)
 }
 
-/// Opens (once per process) the ports of `channel` on the consumer side and
-/// starts the response dispatch thread.
+/// Decodes the manifest of an existing response service.
+fn decode_channel_manifest(
+    service: &IoxPubSub,
+    channel: &str,
+) -> Result<ChannelManifest, RpcError> {
+    ChannelManifest::from_attributes(service.attributes()).map_err(|error| {
+        RpcError::ProtocolMismatch(format!(
+            "channel '{channel}': the response service exists without a valid service manifest \
+             ({error}); rebuild and restart every participant together"
+        ))
+    })
+}
+
+/// Snapshot of a channel's response service, used by readiness.
+#[derive(Debug)]
+pub(crate) struct ChannelProbe {
+    /// Number of providers publishing responses on the channel.
+    pub(crate) publishers: usize,
+    /// Services declared by the provider in the channel manifest.
+    pub(crate) manifest: ChannelManifest,
+}
+
+/// Reads the response service of `channel` without creating it.
 ///
-/// The ports are per channel, not per service: every service of a channel sends
-/// on the same request channel, routed by correlation id. The hot path is a shared
-/// read of the cache — no `String` allocation, no creation gate — and creation is
-/// serialized **per channel** by a gate, never under the cache lock, so a slow
-/// (retrying) open of one channel cannot stall the others.
-pub(super) fn consumer_ports(channel: &str) -> Result<Arc<ConsumerPorts>, RpcError> {
+/// Returns `Ok(None)` while no provider created the channel; a response service
+/// without a valid manifest is a [`RpcError::ProtocolMismatch`].
+pub(crate) fn probe_channel(channel: &str) -> Result<Option<ChannelProbe>, RpcError> {
+    let cached = consumer_cache().with_read(|cache| {
+        cache.get(channel).map(|ports| ChannelProbe {
+            publishers: ports
+                .response_service
+                .dynamic_config()
+                .number_of_publishers(),
+            manifest: ports.manifest.clone(),
+        })
+    });
+    if let Some(probe) = cached {
+        return Ok(Some(probe));
+    }
+    let node = shared_node()?;
+    let Some(service) = open_existing_service(&node, channel, RESPONSE_SUFFIX)? else {
+        return Ok(None);
+    };
+    let manifest = decode_channel_manifest(&service, channel)?;
+    let publishers = service.dynamic_config().number_of_publishers();
+    Ok(Some(ChannelProbe {
+        publishers,
+        manifest,
+    }))
+}
+
+/// Returns the cached ports of `channel`, opening them once the provider's
+/// response service exists.
+///
+/// The consumer never creates a service of the channel: `_resp` is created by
+/// the provider alone, and `Ok(None)` means that creation has not happened yet.
+pub(super) fn try_consumer_ports(channel: &str) -> Result<Option<Arc<ConsumerPorts>>, RpcError> {
     // Fast path: a warm channel is one shared read and one `Arc` clone, exactly
     // the cost of the old global mutex but without serializing concurrent readers.
     if let Some(ports) = consumer_cache().with_read(|cache| cache.get(channel).cloned()) {
-        return Ok(ports);
+        return Ok(Some(ports));
     }
 
     // Slow path: one creator per channel, and the open runs outside the cache lock.
@@ -157,42 +208,134 @@ pub(super) fn consumer_ports(channel: &str) -> Result<Arc<ConsumerPorts>, RpcErr
     let _creator = lock(&gate);
     // Another caller may have opened the channel while we waited for the gate.
     if let Some(ports) = consumer_cache().with_read(|cache| cache.get(channel).cloned()) {
-        return Ok(ports);
+        return Ok(Some(ports));
     }
-    // Transient open failures are retried; others return at once. A failure leaves
-    // the cache empty, so the next call retries rather than caching the failure.
-    let ports = retry_open(
-        channel,
-        OPEN_RETRY_ATTEMPTS,
-        crate::global_cancel_token(),
-        || open_consumer_ports(channel),
-    )?;
+    let Some(ports) = open_consumer_ports(channel)? else {
+        return Ok(None);
+    };
     consumer_cache().with_write(|cache| {
         cache.insert(channel.to_owned(), Arc::clone(&ports));
     });
-    Ok(ports)
+    Ok(Some(ports))
 }
 
-/// Opens the ports of `channel` and starts its response dispatch thread.
+/// Waits for the provider to create the response service of `channel`.
 ///
-/// Split from [`consumer_ports`] so the per-channel creation gate covers the whole
-/// creation while this function remains a straight-line setup.
-fn open_consumer_ports(channel: &str) -> Result<Arc<ConsumerPorts>, RpcError> {
+/// Blocks the calling thread until `deadline`; a retryable open failure is
+/// retried, a [`RpcError::ProtocolMismatch`] returns at once.
+pub(super) fn wait_for_consumer_ports_blocking(
+    channel: &str,
+    deadline: Instant,
+) -> Result<Arc<ConsumerPorts>, RpcError> {
+    loop {
+        match try_consumer_ports(channel) {
+            Ok(Some(ports)) => return Ok(ports),
+            Ok(None) => {}
+            Err(error) if error.is_retryable() => {}
+            Err(error) => return Err(error),
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(provider_channel_missing(channel));
+        }
+        if crate::global_cancel_token().is_cancelled() {
+            return Err(RpcError::Cancelled);
+        }
+        std::thread::sleep(PUBLISH_RETRY_SLEEP.min(deadline - now));
+    }
+}
+
+/// Waits for the provider's response service without blocking the executor.
+pub(super) async fn wait_for_consumer_ports_async(
+    channel: &str,
+    deadline: Instant,
+) -> Result<Arc<ConsumerPorts>, RpcError> {
+    match try_consumer_ports(channel) {
+        Ok(Some(ports)) => return Ok(ports),
+        Ok(None) => {}
+        Err(error) if error.is_retryable() => {}
+        Err(error) => return Err(error),
+    }
+    wait_ports_with_timer(channel, deadline).await
+}
+
+/// Error returned when the provider never created the response service.
+fn provider_channel_missing(channel: &str) -> RpcError {
+    RpcError::TransportError(format!(
+        "provider channel '{channel}' was not created before the provider wait deadline"
+    ))
+}
+
+#[cfg(any(feature = "tokio", feature = "smol", feature = "rt-async"))]
+async fn wait_ports_with_timer(
+    channel: &str,
+    deadline: Instant,
+) -> Result<Arc<ConsumerPorts>, RpcError> {
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(provider_channel_missing(channel));
+        }
+        if crate::global_cancel_token().is_cancelled() {
+            return Err(RpcError::Cancelled);
+        }
+        crate::rt::sleep(PUBLISH_RETRY_SLEEP.min(deadline - now)).await;
+        match try_consumer_ports(channel) {
+            Ok(Some(ports)) => return Ok(ports),
+            Ok(None) => {}
+            Err(error) if error.is_retryable() => {}
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+#[cfg(all(
+    not(feature = "tokio"),
+    not(feature = "smol"),
+    not(feature = "rt-async")
+))]
+async fn wait_ports_with_timer(
+    channel: &str,
+    deadline: Instant,
+) -> Result<Arc<ConsumerPorts>, RpcError> {
+    let channel = channel.to_owned();
+    let (tx, rx) = crate::rt::oneshot::channel::<Result<Arc<ConsumerPorts>, RpcError>>();
+    let _thread = crate::rt::spawn_blocking(move || {
+        let _ = tx.send(wait_for_consumer_ports_blocking(&channel, deadline));
+    });
+    rx.await.unwrap_or_else(|_| {
+        Err(RpcError::TransportError(
+            "the provider-channel wait thread ended without a result".to_string(),
+        ))
+    })
+}
+
+/// Opens the ports of `channel` when the provider's response service exists,
+/// and starts its response dispatch thread.
+///
+/// Split from [`try_consumer_ports`] so the per-channel creation gate covers the
+/// whole creation while this function remains a straight-line setup. Every open
+/// is read-only: the consumer never creates a service of the channel.
+fn open_consumer_ports(channel: &str) -> Result<Option<Arc<ConsumerPorts>>, RpcError> {
     let node = shared_node()?;
-    let request_service = open_service(&node, channel, REQUEST_SUFFIX, OpenMode::CreateOrOpen)?;
-    let response_service = open_service(&node, channel, RESPONSE_SUFFIX, OpenMode::CreateOrOpen)?;
-    let request_notify = open_event_service(
-        &node,
-        channel,
-        REQUEST_NOTIFY_SUFFIX,
-        OpenMode::CreateOrOpen,
-    )?;
-    let response_notify = open_event_service(
-        &node,
-        channel,
-        RESPONSE_NOTIFY_SUFFIX,
-        OpenMode::CreateOrOpen,
-    )?;
+    // The response service is created last by the provider and carries the
+    // manifest: its absence means the provider channel is not ready yet.
+    let Some(response_service) = open_existing_service(&node, channel, RESPONSE_SUFFIX)? else {
+        return Ok(None);
+    };
+    let manifest = decode_channel_manifest(&response_service, channel)?;
+    let Some(request_service) = open_existing_service(&node, channel, REQUEST_SUFFIX)? else {
+        return Ok(None);
+    };
+    let Some(request_notify) = open_existing_event_service(&node, channel, REQUEST_NOTIFY_SUFFIX)?
+    else {
+        return Ok(None);
+    };
+    let Some(response_notify) =
+        open_existing_event_service(&node, channel, RESPONSE_NOTIFY_SUFFIX)?
+    else {
+        return Ok(None);
+    };
 
     // Declared by the service before its ports were opened (see
     // `declare_channel_max_slice_len`, `declare_channel_max_loaned_samples` and
@@ -224,6 +367,7 @@ fn open_consumer_ports(channel: &str) -> Result<Arc<ConsumerPorts>, RpcError> {
     let ports = Arc::new(ConsumerPorts {
         request_service,
         response_service,
+        manifest,
         _request_notify: request_notify,
         _response_notify: response_notify,
         subscriber,
@@ -239,5 +383,5 @@ fn open_consumer_ports(channel: &str) -> Result<Arc<ConsumerPorts>, RpcError> {
     // The thread owns a clone: its ports must outlive the receive loop.
     spawn_response_dispatcher(channel.to_owned(), Arc::clone(&ports));
 
-    Ok(ports)
+    Ok(Some(ports))
 }

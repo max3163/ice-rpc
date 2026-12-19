@@ -56,7 +56,8 @@ pub const PAYLOAD_ALIGNMENT: usize = 16;
 /// **thread** instead of once per call.
 pub(super) const REQUEST_SCRATCH_CAPACITY: usize = 256;
 
-/// How long a call waits for the provider to be connected before failing.
+/// How long a call waits for the provider to create the response channel and
+/// attach a subscriber before failing.
 ///
 /// Overridable with `ICE_RPC_PROVIDER_WAIT_MS`.
 pub(super) const PROVIDER_WAIT_DEFAULT: Duration = Duration::from_secs(30);

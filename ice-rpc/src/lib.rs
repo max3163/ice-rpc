@@ -191,11 +191,19 @@
 //!
 //! The answer is per **channel** (the `group` of `#[service]`): every service
 //! that shares a group shares it, so it says whether *some* provider serves the
-//! channel, not which service of it is answering. A `true` is therefore a
-//! lower bound on availability, not a guarantee that this exact service is the
-//! one running.
+//! channel, not which service of it is answering. For a per-service verdict, use
+//! the channel manifest through [`ServiceReadiness`] (section 6.1).
 //!
-//! ### 6.1 Readiness: registered, ready or failed
+//! ### 6.1 Readiness: the channel manifest gives a verdict per service
+//!
+//! The provider creates the response service `{group}_resp` once all of its
+//! services passed `init()`, and writes the actual list of available services
+//! (`name:version`) into the iceoryx2 **service attributes** (`_services`). A
+//! consumer never creates a channel service: it waits for the response service
+//! to exist, reads the manifest, and only reports `Ready` when the manifest lists
+//! its exact service name and version. A response service without a valid
+//! manifest is refused with [`RpcError::ProtocolMismatch`]; one group is owned by
+//! one provider process.
 //!
 //! [`ServiceState`] and the [`ServiceReadiness`] probe that `#[service]`
 //! generates on every proxy report where a service stands: `Unregistered`,
@@ -216,9 +224,10 @@
 //! }
 //! ```
 //!
-//! For a **consumer** proxy, `Ready` means a provider is visible on the channel
-//! (the same per-channel bound as `is_provider_connected`), not that the remote
-//! process finished its own initialization.
+//! For a **consumer** proxy, `Ready` means the provider's response channel
+//! exists, carries a publisher and its manifest lists this service at this
+//! version. It still says nothing about the provider's business state beyond a
+//! successful `init()`.
 //!
 //! ### 7. Fire-and-forget methods
 //!

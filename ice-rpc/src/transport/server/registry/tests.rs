@@ -81,7 +81,8 @@ fn a_registration_after_the_seal_starts_its_own_channel() {
     .expect("a sealed state accepts a new service");
 
     match registration {
-        Registration::StartNow(dispatcher) => {
+        Registration::StartNow { name, dispatcher } => {
+            assert_eq!(name, "Latecomer");
             assert_eq!(
                 dispatcher.service().id,
                 11,

@@ -117,17 +117,19 @@ pub trait ServiceInit: Send + Sync + 'static {
     /// # Where the coupling actually happens
     ///
     /// Lazily, **at call time**. `locator().get::<P>()` builds a Consumer proxy
-    /// without any connection; the first RPC then opens the channel — creating it
-    /// if no provider exists yet — and waits a **bounded** provider wait (30 s by
-    /// default, `ICE_RPC_PROVIDER_WAIT_MS` overrides it) for a subscriber before
-    /// failing with a [`TransportError`](crate::RpcError::TransportError) reading
-    /// `no subscriber connected`.
+    /// without any connection; the first RPC then waits a **bounded** provider
+    /// wait (30 s by default, `ICE_RPC_PROVIDER_WAIT_MS` overrides it) for the
+    /// provider to create the response channel (the channel manifest) and for a
+    /// subscriber to appear, failing with a
+    /// [`TransportError`](crate::RpcError::TransportError) when the deadline
+    /// elapses.
     ///
     /// To require an external dependency at startup, implement the check inside
     /// [`on_init`](ServiceInit::on_init) yourself, for instance with
     /// [`ServiceLocator::wait_until_ready`](crate::ServiceLocator::wait_until_ready)
-    /// (a bounded wait whose backoff and deadline belong to the locator), or ask
-    /// the generated `{Service}Proxy::is_provider_connected()` — a synchronous,
+    /// (a bounded wait whose backoff and deadline belong to the locator; it reads
+    /// the provider's channel manifest for a per-service, per-version verdict), or
+    /// ask the generated `{Service}Proxy::is_provider_connected()` — a synchronous,
     /// read-only probe that reports whether a provider currently serves the
     /// dependency's channel, without sending any request. Return `false` when it
     /// is not reachable.

@@ -479,14 +479,21 @@ it never consumed — make one call first and the cheap path takes over.
 
 ## Readiness
 
+The provider creates the response service `{group}_resp` once all its services
+passed `init()`, and writes the actual service list (`name:version`) into the
+iceoryx2 **service attributes** (`_services`). A consumer never creates a channel
+service: it waits for `{group}_resp`, reads the manifest, and gets a verdict per
+service and per version. A response service without a valid manifest is refused
+with `ProtocolMismatch`; one group is owned by one provider process.
+
 `ServiceState` and the `ServiceReadiness` probe generated on every proxy give a
 typed answer without waiting:
 
 | State | Meaning |
 |---|---|
-| `Unregistered` | nothing known locally, no provider on the channel |
-| `Registered` | registered locally, not serving yet |
-| `Ready` | initialized and a provider is visible on the channel |
+| `Unregistered` | no provider channel yet, or the service is absent from the manifest |
+| `Registered` | known locally but not serving yet, or the manifest exists with no publisher yet |
+| `Ready` | initialized and served: the manifest lists this service and version, with a publisher |
 | `Failed` | `init()` returned `false` |
 
 - `{Proxy}::readiness().await` is the instantaneous probe;
@@ -495,7 +502,8 @@ typed answer without waiting:
 - `locator().wait_until_ready::<ConfigServiceProxy>(Duration::from_secs(5)).await`
   is an opt-in bounded wait for a dependency served by another process (or the
   `wait_until_ready_blocking` twin for a synchronous entry point). It fails fast
-  when the local `init()` failed.
+  when the local `init()` failed or when the response service has no valid
+  manifest.
 
 `initialize_all` keeps its semantics: no implicit wait, deterministic failure,
 topological order for local dependencies.

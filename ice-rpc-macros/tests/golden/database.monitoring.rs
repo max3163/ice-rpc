@@ -507,7 +507,9 @@ impl ice_rpc::ServiceReadiness for DatabaseApiProxy {
             DatabaseApiMode::Provider { server_started, .. } => {
                 ice_rpc::codegen::provider_readiness(*server_started, "db")
             }
-            DatabaseApiMode::Consumer => ice_rpc::codegen::consumer_readiness("db"),
+            DatabaseApiMode::Consumer => {
+                ice_rpc::codegen::consumer_readiness("db", "Database", 2u16)
+            }
         }
     }
 }

@@ -24,7 +24,10 @@ use ice_rpc_rx::CleanupAction;
 
 use super::dispatch::{ResponseHandler, publish_cancel, release_handler};
 use super::outgoing_trace;
-use super::ports::{ConsumerPorts, consumer_ports, provider_wait_timeout};
+use super::ports::{
+    ConsumerPorts, provider_wait_timeout, try_consumer_ports, wait_for_consumer_ports_async,
+    wait_for_consumer_ports_blocking,
+};
 
 /// Shared state of one in-flight call.
 ///
@@ -232,21 +235,20 @@ where
 
 /// Registers the response handler of one call and builds its header.
 ///
-/// The provider-wait deadline starts here, once, so an async caller that offloads
-/// its wait spends the same total budget a blocking caller would.
+/// The caller computes the provider-wait deadline once, before waiting for the
+/// provider channel, so the channel wait and the subscriber wait share the same
+/// total budget.
 fn register_call<T, E>(
-    channel: &str,
     service: ServiceRef,
     method_id: impl MethodId,
+    ports: Arc<ConsumerPorts>,
+    deadline: Instant,
 ) -> Result<PendingCall<T, E>, RpcError>
 where
     T: Send + 'static,
     E: Send + 'static,
     WireEvent<T, E>: WireDecode,
 {
-    let ports = consumer_ports(channel)?;
-    let deadline = Instant::now() + provider_wait_timeout();
-
     // A call from a provider handler continues its trace, elsewhere the collector
     // supplies it, and failing that it starts one; the value is copied immediately
     // and never held across an await.
@@ -325,7 +327,9 @@ where
     for<'a> <WireEvent<T, E> as rkyv::Archive>::Archived:
         rkyv::bytecheck::CheckBytes<rkyv::api::high::HighValidator<'a, rkyv::rancor::Error>>,
 {
-    let pending = register_call::<T, E>(channel, service, method_id)?;
+    let deadline = Instant::now() + provider_wait_timeout();
+    let ports = wait_for_consumer_ports_blocking(channel, deadline)?;
+    let pending = register_call::<T, E>(service, method_id, ports, deadline)?;
     match publish_until_deadline(
         &pending.ports.publisher,
         &pending.ports.request_service,
@@ -362,7 +366,11 @@ pub fn send_one_way(
     method_id: impl MethodId,
     payload: &[u8],
 ) -> Result<bool, RpcError> {
-    let ports = consumer_ports(channel)?;
+    // A one-way call never waits: without the provider's response service there
+    // is no channel to deliver to, which is the ordinary "nobody took it" case.
+    let Some(ports) = try_consumer_ports(channel)? else {
+        return Ok(false);
+    };
 
     let trace = outgoing_trace();
     let header = RpcHeader::request(method_id, service.id, service.version)
@@ -525,34 +533,72 @@ where
             >,
         >,
 {
-    // Everything that needs the scratch completes before the first suspension
-    // point, so the future never holds the thread-local buffer.
-    let prepared: Result<AttemptedCall<T, E>, RpcError> =
-        REQUEST_SCRATCH.with(|cell| -> Result<AttemptedCall<T, E>, RpcError> {
-            let mut buffer = cell.take().unwrap_or_else(|| {
-                AlignedVec::<{ PAYLOAD_ALIGNMENT }>::with_capacity(REQUEST_SCRATCH_CAPACITY)
+    let deadline = Instant::now() + provider_wait_timeout();
+
+    // Fast path: the provider channel exists, so the scratch completes before
+    // the first suspension point and the first attempt happens inline.
+    if let Some(ports) = try_consumer_ports(channel)? {
+        let prepared: Result<AttemptedCall<T, E>, RpcError> =
+            REQUEST_SCRATCH.with(|cell| -> Result<AttemptedCall<T, E>, RpcError> {
+                let mut buffer = cell.take().unwrap_or_else(|| {
+                    AlignedVec::<{ PAYLOAD_ALIGNMENT }>::with_capacity(REQUEST_SCRATCH_CAPACITY)
+                });
+                buffer.clear();
+
+                let encoded: Result<AlignedVec<{ PAYLOAD_ALIGNMENT }>, rkyv::rancor::Error> =
+                    to_bytes_in(&request, buffer);
+                let bytes = match encoded {
+                    Ok(bytes) => bytes,
+                    Err(e) => {
+                        log::error!("[ice-rpc] request serialization failed: {e:?}");
+                        return Err(RpcError::SerializationError);
+                    }
+                };
+
+                let attempt =
+                    register_and_attempt::<T, E>(service, method_id, &bytes, ports, deadline);
+                // The buffer goes back whether the call started or not.
+                cell.set(Some(bytes));
+                attempt
             });
-            buffer.clear();
+        let (pending, retry_payload) = prepared?;
+        // The request value has no use past this point; do not carry it into the wait.
+        drop(request);
+        return finish_async(pending, retry_payload).await;
+    }
 
-            let encoded: Result<AlignedVec<{ PAYLOAD_ALIGNMENT }>, rkyv::rancor::Error> =
-                to_bytes_in(&request, buffer);
-            let bytes = match encoded {
-                Ok(bytes) => bytes,
-                Err(e) => {
-                    log::error!("[ice-rpc] request serialization failed: {e:?}");
-                    return Err(RpcError::SerializationError);
-                }
-            };
-
-            let attempt = register_and_attempt::<T, E>(channel, service, method_id, &bytes);
-            // The buffer goes back whether the call started or not.
-            cell.set(Some(bytes));
-            attempt
-        });
-    let (pending, retry_payload) = prepared?;
-    // The request value has no use past this point; do not carry it into the wait.
+    // The provider has not created the response channel yet: encode into an
+    // owned buffer (nothing thread-local can cross the wait), wait for the
+    // channel within the deadline, then register and make the first attempt.
+    let mut buffer = AlignedVec::<{ PAYLOAD_ALIGNMENT }>::with_capacity(REQUEST_SCRATCH_CAPACITY);
+    buffer.clear();
+    let encoded: Result<AlignedVec<{ PAYLOAD_ALIGNMENT }>, rkyv::rancor::Error> =
+        to_bytes_in(&request, buffer);
+    let bytes = match encoded {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            log::error!("[ice-rpc] request serialization failed: {e:?}");
+            return Err(RpcError::SerializationError);
+        }
+    };
     drop(request);
 
+    let ports = wait_for_consumer_ports_async(channel, deadline).await?;
+    let (pending, retry_payload) =
+        register_and_attempt::<T, E>(service, method_id, &bytes, ports, deadline)?;
+    drop(bytes);
+    finish_async(pending, retry_payload).await
+}
+
+/// Completes a prepared call: inline success, or the delivery wait.
+async fn finish_async<T, E>(
+    pending: PendingCall<T, E>,
+    retry_payload: Option<Vec<u8>>,
+) -> Result<Observable<T, E>, RpcError>
+where
+    T: Send + 'static,
+    E: Send + 'static,
+{
     match retry_payload {
         // Delivered on the first attempt: the hot path, unchanged.
         None => pending.complete(),
@@ -574,17 +620,18 @@ where
 /// retried: the copy is the price of leaving the thread-local scratch behind, and
 /// it is paid on the slow path alone.
 fn register_and_attempt<T, E>(
-    channel: &str,
     service: ServiceRef,
     method_id: impl MethodId,
     payload: &[u8],
+    ports: Arc<ConsumerPorts>,
+    deadline: Instant,
 ) -> Result<AttemptedCall<T, E>, RpcError>
 where
     T: Send + 'static,
     E: Send + 'static,
     WireEvent<T, E>: WireDecode,
 {
-    let mut pending = register_call::<T, E>(channel, service, method_id)?;
+    let mut pending = register_call::<T, E>(service, method_id, ports, deadline)?;
     match first_attempt(
         &pending.ports.publisher,
         &pending.ports.request_service,

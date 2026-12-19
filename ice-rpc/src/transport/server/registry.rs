@@ -21,7 +21,10 @@ use crate::global::Locked;
 use crate::types::RpcError;
 
 use super::super::bridge::ServiceDispatcher;
-use super::spawn_native_service;
+use super::super::manifest::ChannelManifest;
+use super::super::open::verify_response_manifest;
+use super::super::shared_node;
+use super::spawn_channel;
 
 /// One service waiting for its channel to be started.
 ///
@@ -77,7 +80,12 @@ enum Registration {
     /// The service joined a channel that starts at the seal.
     Deferred,
     /// The state is sealed: the caller starts this channel thread immediately.
-    StartNow(ServiceDispatcher),
+    StartNow {
+        /// Logical name of the service that starts the channel.
+        name: &'static str,
+        /// Dispatcher of that service.
+        dispatcher: ServiceDispatcher,
+    },
 }
 
 /// Inserts `dispatcher` into `state`, reporting whether the caller has to start
@@ -93,7 +101,12 @@ fn register_into(
     dispatcher: ServiceDispatcher,
 ) -> Result<Registration, String> {
     let registry = match state {
-        ChannelState::Sealed => return Ok(Registration::StartNow(dispatcher)),
+        ChannelState::Sealed => {
+            return Ok(Registration::StartNow {
+                name: service_name,
+                dispatcher,
+            });
+        }
         ChannelState::Pending(registry) => registry,
     };
 
@@ -152,16 +165,23 @@ pub fn register_native_service(
         Registration::Deferred => {
             log::debug!("[transport] '{service_name}' registered on channel '{channel}'");
         }
-        Registration::StartNow(dispatcher) => {
+        Registration::StartNow { name, dispatcher } => {
             // Created after the seal: no later `initialize_all` drains the map for
             // it, so this registration is the one that starts the channel.
             log::debug!(
-                "[transport] '{service_name}' registered after the seal on channel \
+                "[transport] '{name}' registered after the seal on channel \
                  '{channel}'; starting it now"
             );
-            let handle = spawn_native_service(
+            let manifest = ChannelManifest::from_services([(name, dispatcher.service().version)])
+                .map_err(|error| {
+                RpcError::ProtocolMismatch(format!("channel '{channel}': {error}"))
+            })?;
+            let node = shared_node()?;
+            verify_response_manifest(&node, channel, &manifest)?;
+            let handle = spawn_channel(
                 channel,
                 vec![dispatcher],
+                manifest,
                 crate::global_cancel_token().clone(),
             );
             crate::locator::ServiceLocator::global().register_shutdown_thread(handle);
@@ -170,14 +190,37 @@ pub fn register_native_service(
     Ok(())
 }
 
-/// Starts one thread per registered channel.
+/// Starts one thread per registered channel, after verifying every manifest.
 ///
 /// Called once, after every provider `on_init`. A registration that arrives
 /// afterwards starts its own thread; either way no channel is left without one.
-pub fn start_registered_channels() {
+///
+/// The preflight checks any existing response service **before** spawning a
+/// thread, so a manifest conflict fails `initialize_all` instead of leaving a
+/// provider whose channel thread silently died.
+pub fn start_registered_channels() -> Result<(), String> {
     let channels = channel_state().with(take_pending_channels);
+    if channels.is_empty() {
+        return Ok(());
+    }
 
+    let node =
+        shared_node().map_err(|error| format!("cannot verify channel manifests: {error}"))?;
+    let mut prepared = Vec::with_capacity(channels.len());
     for (channel, pending) in channels {
+        let manifest = ChannelManifest::from_services(
+            pending
+                .services
+                .iter()
+                .map(|svc| (svc.name, svc.dispatcher.service().version)),
+        )
+        .map_err(|error| format!("service '{channel}': {error}"))?;
+        verify_response_manifest(&node, &channel, &manifest)
+            .map_err(|error| format!("service '{channel}': {error}"))?;
+        prepared.push((channel, pending, manifest));
+    }
+
+    for (channel, pending, manifest) in prepared {
         let services = pending
             .services
             .into_iter()
@@ -185,9 +228,10 @@ pub fn start_registered_channels() {
             .collect();
         // Registered so the clean shutdown waits for the thread that owns the
         // ports.
-        let handle = spawn_native_service(&channel, services, pending.stop);
+        let handle = spawn_channel(&channel, services, manifest, pending.stop);
         crate::locator::ServiceLocator::global().register_shutdown_thread(handle);
     }
+    Ok(())
 }
 
 #[cfg(test)]

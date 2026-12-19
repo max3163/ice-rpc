@@ -21,8 +21,10 @@ use iceoryx2::service::builder::publish_subscribe::{
     PublishSubscribeOpenOrCreateError,
 };
 
+use super::manifest::ChannelManifest;
 use super::{
-    Iox, IoxEvent, IoxNode, IoxPubSub, OPEN_RETRY_SLEEP, PAYLOAD_ALIGNMENT, transport_error,
+    Iox, IoxEvent, IoxNode, IoxPubSub, OPEN_RETRY_SLEEP, PAYLOAD_ALIGNMENT, RESPONSE_SUFFIX,
+    transport_error,
 };
 use crate::CancellationToken;
 use crate::types::{RpcError, RpcHeader};
@@ -114,6 +116,106 @@ pub(super) fn open_service(
     }
 }
 
+/// How the provider obtained the response service of a channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ManifestAdoption {
+    /// This process created the response service with its manifest.
+    Created,
+    /// An existing response service carried the exact expected manifest.
+    Adopted,
+}
+
+/// Opens or creates the **response service** of a channel with its manifest.
+///
+/// This is the provider-only creation path: `_resp` is the channel's manifest,
+/// so an existing service without a manifest or with a different one is a
+/// protocol mismatch, never adopted silently. The manifest is written as
+/// iceoryx2 service attributes, which consumers read in read-only mode.
+pub(super) fn open_or_create_response_service(
+    node: &IoxNode,
+    channel: &str,
+    manifest: &ChannelManifest,
+) -> Result<(IoxPubSub, ManifestAdoption), RpcError> {
+    match pub_sub_builder(node, channel, RESPONSE_SUFFIX)?.open() {
+        Ok(service) => return adopt_response_service(channel, manifest, service),
+        Err(PublishSubscribeOpenError::DoesNotExist) => {}
+        Err(error) => return Err(pub_sub_open_error("open response service", error)),
+    }
+
+    let specifier = manifest
+        .to_attributes()
+        .map_err(|error| RpcError::ProtocolMismatch(format!("channel '{channel}': {error}")))?;
+    let created =
+        pub_sub_builder(node, channel, RESPONSE_SUFFIX)?.create_with_attributes(&specifier);
+    match created {
+        Ok(service) => Ok((service, ManifestAdoption::Created)),
+        // Another process won the creation race: adopt it only if it carries
+        // the exact manifest we expect.
+        Err(
+            PublishSubscribeCreateError::AlreadyExists
+            | PublishSubscribeCreateError::IsBeingCreatedByAnotherInstance,
+        ) => {
+            let service = pub_sub_builder(node, channel, RESPONSE_SUFFIX)?
+                .open()
+                .map_err(|error| pub_sub_open_error("open response service", error))?;
+            adopt_response_service(channel, manifest, service)
+        }
+        Err(error) => Err(pub_sub_create_error("create response service", error)),
+    }
+}
+
+/// Verifies the manifest of an existing response service and returns it.
+fn adopt_response_service(
+    channel: &str,
+    expected: &ChannelManifest,
+    service: IoxPubSub,
+) -> Result<(IoxPubSub, ManifestAdoption), RpcError> {
+    check_response_manifest(channel, expected, service.attributes())?;
+    Ok((service, ManifestAdoption::Adopted))
+}
+
+/// Compares the manifest carried by a response service with `expected`.
+fn check_response_manifest(
+    channel: &str,
+    expected: &ChannelManifest,
+    attributes: &AttributeSet,
+) -> Result<(), RpcError> {
+    let actual = ChannelManifest::from_attributes(attributes).map_err(|error| {
+        RpcError::ProtocolMismatch(format!(
+            "channel '{channel}': the response service exists but {error}; \
+             expected '{expected}'. Restart all peers of the group together, or purge the \
+             iceoryx2 state if the service was left over by a killed process",
+            expected = expected.describe(),
+        ))
+    })?;
+    if &actual != expected {
+        return Err(RpcError::ProtocolMismatch(format!(
+            "channel '{channel}': the response service was created with manifest '{actual}' \
+             instead of '{expected}'; restart all peers of the group together",
+            actual = actual.describe(),
+            expected = expected.describe(),
+        )));
+    }
+    Ok(())
+}
+
+/// Fails when a response service already exists for `channel` without the exact
+/// manifest `expected`; succeeds when it does not exist yet or matches.
+///
+/// Used by the provider's startup preflight, before any channel thread is
+/// spawned, so a manifest conflict fails `initialize_all` instead of silently
+/// killing the channel thread.
+pub(super) fn verify_response_manifest(
+    node: &IoxNode,
+    channel: &str,
+    manifest: &ChannelManifest,
+) -> Result<(), RpcError> {
+    match open_existing_service(node, channel, RESPONSE_SUFFIX)? {
+        Some(service) => check_response_manifest(channel, manifest, service.attributes()),
+        None => Ok(()),
+    }
+}
+
 /// Opens the pub/sub service of one direction of `channel`, **if it exists**.
 ///
 /// Never creates it: `Ok(None)` is the ordinary "no process owns this service"
@@ -128,6 +230,21 @@ pub(super) fn open_existing_service(
         Ok(service) => Ok(Some(service)),
         Err(PublishSubscribeOpenError::DoesNotExist) => Ok(None),
         Err(e) => Err(pub_sub_open_error("open service (read-only)", e)),
+    }
+}
+
+/// Opens an event service of `channel` only if it exists, never creating it.
+pub(super) fn open_existing_event_service(
+    node: &IoxNode,
+    channel: &str,
+    suffix: &str,
+) -> Result<Option<IoxEvent>, RpcError> {
+    let topic = format!("{channel}{suffix}");
+    let name = ServiceName::new(&topic).map_err(|e| transport_error("service name", e))?;
+    match node.service_builder(&name).event().open() {
+        Ok(service) => Ok(Some(service)),
+        Err(EventOpenError::DoesNotExist) => Ok(None),
+        Err(error) => Err(event_open_error("open event service (read-only)", error)),
     }
 }
 
@@ -548,5 +665,77 @@ mod tests {
 
         assert!(opened.is_err());
         assert_eq!(attempts, 1, "a cancelled token stops before any retry");
+    }
+
+    /// A channel name unique to the test process and call.
+    fn unique_channel(prefix: &str) -> String {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let index = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        format!("{prefix}{}x{index}", std::process::id())
+    }
+
+    /// A response service created without attributes is refused by both the
+    /// provider and the consumer readiness probe.
+    #[test]
+    fn a_response_service_without_a_manifest_is_refused() {
+        let node = crate::transport::shared_node().expect("shared node");
+        let channel = unique_channel("UnitManifestMissing");
+        let raw = pub_sub_builder(&node, &channel, RESPONSE_SUFFIX)
+            .expect("builder")
+            .create()
+            .expect("create without attributes");
+
+        let manifest = ChannelManifest::from_services([("Echo", 1)]).expect("valid manifest");
+        let provider_error = open_or_create_response_service(&node, &channel, &manifest)
+            .expect_err("the provider must refuse a service without a manifest");
+        assert!(
+            matches!(provider_error, RpcError::ProtocolMismatch(_)),
+            "{provider_error:?}"
+        );
+
+        let consumer_error = crate::transport::probe_channel(&channel)
+            .expect_err("the consumer must refuse a service without a manifest");
+        assert!(
+            matches!(consumer_error, RpcError::ProtocolMismatch(_)),
+            "{consumer_error:?}"
+        );
+        drop(raw);
+    }
+
+    /// The provider creates the response service with its manifest, adopts it
+    /// when the manifest matches, and refuses a different one.
+    #[test]
+    fn a_response_service_is_created_with_its_manifest_then_adopted() {
+        let node = crate::transport::shared_node().expect("shared node");
+        let channel = unique_channel("UnitManifestCreated");
+        let manifest =
+            ChannelManifest::from_services([("Echo", 1), ("Calc", 2)]).expect("valid manifest");
+
+        let (service, adoption) = open_or_create_response_service(&node, &channel, &manifest)
+            .expect("create with manifest");
+        assert_eq!(adoption, ManifestAdoption::Created);
+        verify_response_manifest(&node, &channel, &manifest).expect("manifest matches");
+
+        let probe = crate::transport::probe_channel(&channel)
+            .expect("probe answers")
+            .expect("service exists");
+        assert_eq!(probe.publishers, 0);
+        assert!(probe.manifest.contains("Echo", 1));
+        assert!(probe.manifest.contains("Calc", 2));
+        assert!(!probe.manifest.contains("Echo", 2));
+
+        let other = ChannelManifest::from_services([("Echo", 1)]).expect("valid manifest");
+        let error = verify_response_manifest(&node, &channel, &other)
+            .expect_err("a different manifest is refused");
+        assert!(matches!(error, RpcError::ProtocolMismatch(_)), "{error:?}");
+        let error = open_or_create_response_service(&node, &channel, &other)
+            .expect_err("the provider refuses a different manifest");
+        assert!(matches!(error, RpcError::ProtocolMismatch(_)), "{error:?}");
+
+        let (second, adoption) = open_or_create_response_service(&node, &channel, &manifest)
+            .expect("the same manifest is adopted");
+        assert_eq!(adoption, ManifestAdoption::Adopted);
+        drop(second);
+        drop(service);
     }
 }

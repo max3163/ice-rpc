@@ -76,8 +76,8 @@ fn a_call_never_waits_for_its_provider_inside_a_poll() {
         Err(other) => panic!("expected a transport error, got {other:?}"),
     };
     assert!(
-        message.contains("no subscriber connected"),
-        "the provider wait must keep its message, got {message}"
+        message.contains("provider channel") && message.contains("was not created"),
+        "the provider wait must name the missing response channel, got {message}"
     );
     assert!(
         elapsed >= Duration::from_millis(WAIT_MS - 20),

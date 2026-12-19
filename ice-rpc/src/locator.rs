@@ -508,8 +508,9 @@ impl ServiceLocator {
                 .store(ServiceState::Ready.to_u8(), Ordering::Release);
         }
 
-        // Every provider has registered its channel: start the channel threads.
-        crate::transport::start_registered_channels();
+        // Every provider has registered its channel: verify the manifests and
+        // start the channel threads.
+        crate::transport::start_registered_channels()?;
         Ok(())
     }
 
@@ -1154,9 +1155,10 @@ mod tests {
         // `test_block_on`, not `pollster::block_on`: the readiness backoff sleeps
         // through `rt::sleep`, which under the `tokio` facade needs an active
         // runtime — exactly what the test helper supplies.
-        let state =
-            crate::rt::test_block_on(locator.wait_until_ready::<ReadyMock>(Duration::from_millis(50)))
-                .expect("the probe already reports a ready state");
+        let state = crate::rt::test_block_on(
+            locator.wait_until_ready::<ReadyMock>(Duration::from_millis(50)),
+        )
+        .expect("the probe already reports a ready state");
         assert_eq!(state, ServiceState::Ready);
     }
 
@@ -1166,9 +1168,10 @@ mod tests {
         let mock = ReadyMock::new(ServiceState::Unregistered);
         pollster::block_on(locator.register(mock));
 
-        let error =
-            crate::rt::test_block_on(locator.wait_until_ready::<ReadyMock>(Duration::from_millis(20)))
-                .expect_err("nothing makes the mock ready");
+        let error = crate::rt::test_block_on(
+            locator.wait_until_ready::<ReadyMock>(Duration::from_millis(20)),
+        )
+        .expect_err("nothing makes the mock ready");
         assert!(
             matches!(
                 error,
@@ -1209,9 +1212,10 @@ mod tests {
         pollster::block_on(locator.initialize_all()).expect_err("the pass fails");
 
         let start = Instant::now();
-        let error =
-            crate::rt::test_block_on(locator.wait_until_ready::<ReadyMock>(Duration::from_secs(30)))
-                .expect_err("a failed init is deterministic");
+        let error = crate::rt::test_block_on(
+            locator.wait_until_ready::<ReadyMock>(Duration::from_secs(30)),
+        )
+        .expect_err("a failed init is deterministic");
         assert!(
             matches!(
                 error,

@@ -134,6 +134,35 @@ registry keyed by correlation id, and the token a handler reads with
 routed before any dispatcher lookup — a Cancel for a method the provider does not
 have still stops the call it names.
 
+## The channel manifest: attributes on the response service
+
+The provider creates the response service `{channel}_resp` only once every
+service of its group passed `init()`, and writes the actual service list
+(`name:version`) into the service's iceoryx2 **attributes** under the reserved
+key `_services` (values at most 256 bytes, up to 8 attributes). A consumer opens
+that service read-only and reads the manifest to obtain a per-service,
+per-version readiness verdict.
+
+Two properties matter for compatibility:
+
+- **No header, alignment or buffer change.** Attributes live in the service's
+  static configuration; `RpcHeader`, `PROTOCOL_VERSION` and the iceoryx2 service
+  capacity settings are untouched, so no purge is needed and the layout version
+  does not change.
+- **Strict refusal, no legacy mode.** A response service without a valid
+  manifest — or with a different one — is refused with `ProtocolMismatch` by both
+  the provider (startup preflight) and the consumer (readiness and port opening).
+  An older consumer that opens the service with a plain `open()` still works when
+  the provider created it first, because plain opens ignore attributes; an older
+  peer that creates `_resp` itself leaves no manifest and is therefore refused
+  by a new provider.
+
+The manifest is immutable for the lifetime of the service: changing the set of
+services or their versions requires restarting every peer of the group together.
+One group is owned by one provider process; a second provider cannot add entries
+to an existing manifest. A group whose serialized manifest exceeds the attribute
+capacity fails at provider startup with an explicit error.
+
 ## The procedure
 
 ## A clean shutdown releases what the process created

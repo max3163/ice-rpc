@@ -17,6 +17,10 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 - **runtime:** Split HTTP, locator and JSON modules
 - **channels:** Deduplicate routing and test suites
 
+### Dependencies
+
+- **deps:** Update rust crate trillium to v1.6.0
+
 ### Documentation
 
 - **readme:** Extract architecture details and condense readme

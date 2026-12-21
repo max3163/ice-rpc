@@ -33,6 +33,9 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 - **locator:** Give the tokio facade a runtime in the readiness wait tests
 - **rx:** Drop the nightly-only lints.cargo table from the manifest
 - **transport:** Start the provider-wait budget after the initial channel probe
+- **http:** Require a JSON Content-Type on POST
+- **http:** Report an oversized POST body as 413
+- **http:** Return a generic message for transport failures
 
 ## [0.5.6] - 2026-12-18
 

@@ -6,7 +6,8 @@ use super::introspection::{
     introspection_schema, introspection_services,
 };
 use super::query::{
-    params_to_json, parse_json_body, parse_query_string, parse_scalar, percent_decode, split_path,
+    is_json_content_type, params_to_json, parse_json_body, parse_query_string, parse_scalar,
+    percent_decode, split_path,
 };
 use super::*;
 use crate::json::{JsonArgInfo, JsonEventSink, JsonInvoker, JsonMethodInfo};
@@ -147,6 +148,17 @@ fn parse_json_body_handles_empty_valid_and_invalid_bodies() {
     );
     let message = parse_json_body("{not json}").expect_err("invalid JSON must be refused");
     assert!(message.contains("not valid JSON"), "{message}");
+}
+
+#[test]
+fn only_the_json_media_type_is_accepted_for_a_post() {
+    assert!(is_json_content_type("application/json"));
+    assert!(is_json_content_type("application/json; charset=utf-8"));
+    assert!(is_json_content_type(" Application/JSON ; charset=utf-8"));
+    assert!(!is_json_content_type("text/plain"));
+    assert!(!is_json_content_type("application/x-www-form-urlencoded"));
+    assert!(!is_json_content_type("application/json-patch+json"));
+    assert!(!is_json_content_type(""));
 }
 
 #[test]

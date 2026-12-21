@@ -83,12 +83,30 @@ pub(super) fn hex_value(b: u8) -> Option<u8> {
     }
 }
 
+/// Returns `true` when `value` is the JSON media type.
+///
+/// Only the media type before any `;` parameter is compared, case-insensitively
+/// as RFC 9110 defines it: `application/json` and `Application/JSON; charset=utf-8`
+/// are accepted, while `text/plain`, `application/x-www-form-urlencoded` and
+/// `application/json-patch+json` are not. The gateway requires this media type on
+/// a `POST` because a browser cannot send a cross-origin JSON request without a
+/// CORS preflight, which closes the "simple request" CSRF path.
+pub(super) fn is_json_content_type(value: &str) -> bool {
+    value
+        .split(';')
+        .next()
+        .is_some_and(|media_type| media_type.trim().eq_ignore_ascii_case("application/json"))
+}
+
 /// Parses the body of a `POST`.
 ///
-/// An empty body keeps its historical meaning — "no argument" — so a zero-argument
-/// method called with `curl -X POST` still works. A non-empty body that is not
-/// valid JSON is reported as `E_INVALID_JSON` instead of being silently passed as
-/// `null`, which used to surface as a misleading invalid-parameter error.
+/// Reached only once the request declared `Content-Type: application/json` (see
+/// [`is_json_content_type`]). An empty body keeps its historical meaning — "no
+/// argument" — so a zero-argument method called with
+/// `curl -X POST -H 'Content-Type: application/json'` still works. A non-empty
+/// body that is not valid JSON is reported as `E_INVALID_JSON` instead of being
+/// silently passed as `null`, which used to surface as a misleading
+/// invalid-parameter error.
 pub(super) fn parse_json_body(body: &str) -> Result<Value, String> {
     if body.trim().is_empty() {
         return Ok(Value::Null);

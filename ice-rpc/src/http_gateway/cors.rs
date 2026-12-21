@@ -18,12 +18,17 @@ pub enum OriginPolicy {
     /// Echo any request origin: the gateway refuses none.
     ///
     /// Convenient for a page served from an unknown host, but it disables the
-    /// origin check the default policy provides.
+    /// origin check the default policy provides. A cross-origin `POST` still
+    /// needs the JSON content type and therefore a CORS preflight, to which the
+    /// gateway answers `Access-Control-Allow-Origin` — widening this policy is
+    /// not authentication.
     AllowAny,
     /// Do not handle CORS at all: no preflight answer, no
     /// `Access-Control-Allow-Origin` header, and no origin refusal.
     ///
-    /// For a gateway behind a reverse proxy that owns the CORS policy.
+    /// For a gateway behind a reverse proxy that owns the CORS policy. A browser
+    /// preflight is answered `405` here, so the JSON content-type requirement on
+    /// `POST` keeps a foreign page from sending a simple non-JSON request.
     Disabled,
 }
 

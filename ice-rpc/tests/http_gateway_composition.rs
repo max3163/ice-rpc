@@ -114,22 +114,16 @@ struct Response {
     body: String,
 }
 
-/// Performs one request over a fresh TCP connection.
-async fn request(port: u16, method: &str, path: &str, origin: Option<&str>) -> Response {
+/// Sends one raw HTTP/1.1 request over a fresh TCP connection and parses the answer.
+async fn exchange(port: u16, raw_request: String) -> Response {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let mut stream = tokio::net::TcpStream::connect(address)
         .await
         .expect("the gateway accepts the connection");
-    let origin_header = origin
-        .map(|origin| format!("Origin: {origin}\r\n"))
-        .unwrap_or_default();
-    let request = format!(
-        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{origin_header}Connection: close\r\nContent-Length: 0\r\n\r\n"
-    );
     stream
-        .write_all(request.as_bytes())
+        .write_all(raw_request.as_bytes())
         .await
         .expect("the gateway reads the request");
     let mut raw = String::new();
@@ -149,6 +143,35 @@ async fn request(port: u16, method: &str, path: &str, origin: Option<&str>) -> R
         head: head.to_ascii_lowercase(),
         body: body.to_string(),
     }
+}
+
+/// Performs one body-less request over a fresh TCP connection.
+async fn request(port: u16, method: &str, path: &str, origin: Option<&str>) -> Response {
+    let origin_header = origin
+        .map(|origin| format!("Origin: {origin}\r\n"))
+        .unwrap_or_default();
+    exchange(
+        port,
+        format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{origin_header}Connection: close\r\nContent-Length: 0\r\n\r\n"
+        ),
+    )
+    .await
+}
+
+/// Performs one `POST` with a body and an optional `Content-Type`.
+async fn post(port: u16, path: &str, content_type: Option<&str>, body: &str) -> Response {
+    let content_type_header = content_type
+        .map(|value| format!("Content-Type: {value}\r\n"))
+        .unwrap_or_default();
+    exchange(
+        port,
+        format!(
+            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{content_type_header}Connection: close\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        ),
+    )
+    .await
 }
 
 /// Returns a port that was free a moment ago.
@@ -216,6 +239,43 @@ async fn custom_handlers_and_the_configuration_compose_with_the_rest_routes() {
         assert_eq!(call.status, 200);
         assert!(call.body.contains("\"status\":\"ok\""), "{}", call.body);
 
+        // A POST must declare the JSON media type: anything else is refused
+        // before the body is parsed, so a browser "simple request" (text/plain,
+        // form encoding) never reaches a served route.
+        let wrong_type = post(
+            compose_port,
+            "/MockService/echo",
+            Some("text/plain"),
+            r#"{"x":1}"#,
+        )
+        .await;
+        assert_eq!(wrong_type.status, 415);
+        assert!(
+            wrong_type.body.contains("E_UNSUPPORTED_MEDIA_TYPE"),
+            "{}",
+            wrong_type.body
+        );
+
+        // A missing Content-Type is refused too: a body-less simple request is
+        // never preflighted, so the absent header must not fall through.
+        let no_type = post(compose_port, "/MockService/echo", None, "").await;
+        assert_eq!(no_type.status, 415);
+
+        // With the JSON media type (parameters included) the POST reaches the service.
+        let json_post = post(
+            compose_port,
+            "/MockService/echo",
+            Some("application/json; charset=utf-8"),
+            r#"{"x":1}"#,
+        )
+        .await;
+        assert_eq!(json_post.status, 200);
+        assert!(
+            json_post.body.contains("\"status\":\"ok\""),
+            "{}",
+            json_post.body
+        );
+
         // Introspection is claimed by the gateway...
         let services = request(compose_port, "GET", "/_rpc/services", None).await;
         assert_eq!(services.status, 200);
@@ -282,6 +342,17 @@ async fn custom_handlers_and_the_configuration_compose_with_the_rest_routes() {
             "{}",
             any_origin.head
         );
+
+        // Widening the origin policy does not relax the media-type check: a
+        // foreign page still cannot send a simple non-JSON POST.
+        let any_origin_form = post(
+            policy_port,
+            "/MockService/echo",
+            Some("application/x-www-form-urlencoded"),
+            "x=1",
+        )
+        .await;
+        assert_eq!(any_origin_form.status, 415);
     })
     .await;
 

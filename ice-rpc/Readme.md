@@ -639,10 +639,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 Services are then reachable through `/{service}/{method}`:
 
-| HTTP method | URL                                       | Parameters   |
-| ----------- | ----------------------------------------- | ------------ |
-| `GET`       | `/{service}/{method}?arg1=val1&arg2=val2` | Query string |
-| `POST`      | `/{service}/{method}`                     | JSON body    |
+| HTTP method | URL                                       | Parameters                                   |
+| ----------- | ----------------------------------------- | -------------------------------------------- |
+| `GET`       | `/{service}/{method}?arg1=val1&arg2=val2` | Query string                                 |
+| `POST`      | `/{service}/{method}`                     | JSON body (`Content-Type: application/json`) |
 
 Query values are typed by inference: `"true"`/`"false"` → boolean,
 `"null"`/`"none"` → null, `"42"` → integer, `"3.14"` → float, otherwise a
@@ -658,6 +658,19 @@ clients); present → it must match `*.{domain}` or `{domain}`; otherwise `403`.
 The domain comes from `ICE_HTTP_ALLOWED_ORIGIN` (default `my-domain.com`) or
 `HttpGatewayConfig::with_origin_policy`. The gateway also answers the browser
 preflight (`OPTIONS`) and echoes the accepted origin.
+
+A `POST` must carry `Content-Type: application/json` (a `; charset=…` parameter
+is accepted); any other media type — or a missing header — is refused with
+`415 E_UNSUPPORTED_MEDIA_TYPE` before the body is read. Requiring the JSON media
+type forces a browser CORS preflight, so a foreign page cannot reach a served
+route with a "simple request" (`text/plain`, form encoding) even when the origin
+policy is widened (`AllowAny`) or disabled (`Disabled`). Widening the origin
+policy is not authentication: keep an authenticating handler or reverse proxy in
+front of a gateway that exposes mutating methods.
+
+`GET` carries its arguments in the URL, and a cross-origin navigation does not
+always send an `Origin` header: expose read-only methods through it and use
+`POST` for the others.
 
 `GET /_rpc/services` and `GET /_rpc/schema` describe the exposed surface
 (service names, methods, arguments, types, one-way and streaming flags) without

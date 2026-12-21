@@ -44,7 +44,7 @@
 //! | HTTP method | URL | Parameters |
 //! |---|---|---|
 //! | GET | `/{service}/{method}?arg1=val1&arg2=val2` | Query string |
-//! | POST | `/{service}/{method}` | JSON body |
+//! | POST | `/{service}/{method}` | JSON body, `Content-Type: application/json` |
 //!
 //! # Response format
 //!
@@ -69,11 +69,26 @@
 //! | the transport failed | `502` |
 //! | unknown service, or unknown method | `404` |
 //! | another HTTP verb | `405` |
+//! | a `POST` whose `Content-Type` is not `application/json` | `415` |
 //!
 //! `202 Accepted` is the honest answer for a one-way method: the gateway
 //! published the request, and **no answer will ever exist**. `delivered` says
 //! whether a subscriber took the sample; it is not an acknowledgement that the
 //! service processed it, so `delivered: false` is still a `202`, not an error.
+//!
+//! # POST body
+//!
+//! A `POST` must declare `Content-Type: application/json` (a parameter such as
+//! `charset=utf-8` is accepted); any other media type — including an absent
+//! header — is refused with `415` before the body is read. A browser cannot send
+//! a cross-origin request with a JSON content type without a CORS preflight, so
+//! this check closes the "simple request" path (`text/plain`, form encoding) a
+//! foreign page could otherwise use, even when the origin policy is widened or
+//! disabled.
+//!
+//! `GET` carries its arguments in the URL, and a cross-origin navigation does not
+//! always send an `Origin` header; expose read-only methods through it and use
+//! `POST` for the others.
 //!
 //! Only the reading of **one** value is exposed: a browser cannot consume an
 //! endless stream, and waiting for every value would buffer it in memory.
@@ -115,6 +130,12 @@
 //! A page served from a custom scheme (`app://`, `file://`) must therefore either
 //! use a matching allowlist entry or go through the Phoenix Channels gateway,
 //! which has its own explicit origin policy.
+//!
+//! [`OriginPolicy::AllowAny`] and [`OriginPolicy::Disabled`] widen or disable the
+//! origin check; neither authenticates a caller. A gateway exposing mutating
+//! methods still belongs behind an authenticating handler or reverse proxy. The
+//! JSON content-type requirement on `POST` stays in force under every policy, so a
+//! foreign page still cannot send a body-less or `text/plain` simple request.
 //!
 //! # Composition and configuration
 //!
@@ -159,7 +180,9 @@ use introspection::{
     IntrospectionRoute, introspection_filter, introspection_route, introspection_schema,
     introspection_services,
 };
-use query::{params_to_json, parse_json_body, parse_query_string, split_path};
+use query::{
+    is_json_content_type, params_to_json, parse_json_body, parse_query_string, split_path,
+};
 
 /// Whether the gateway serves the read-only `/_rpc/...` routes.
 #[non_exhaustive]
@@ -368,6 +391,20 @@ impl HttpGateway {
         self.cors_error(conn, origin, 405, "E_METHOD_NOT_ALLOWED", message)
     }
 
+    /// Answers a `POST` whose `Content-Type` is not `application/json`.
+    ///
+    /// Refused before the body is read, with the CORS headers of `origin` so a
+    /// browser client can read the failure.
+    fn unsupported_media_type(&self, conn: Conn, origin: Option<&str>) -> Conn {
+        self.cors_error(
+            conn,
+            origin,
+            415,
+            "E_UNSUPPORTED_MEDIA_TYPE",
+            "POST requires Content-Type: application/json.",
+        )
+    }
+
     /// Answers `404 E_UNKNOWN_ROUTE`, the historical answer for a path the
     /// gateway does not serve.
     fn unknown_route(&self, conn: Conn, origin: Option<&str>) -> Conn {
@@ -469,6 +506,14 @@ impl HttpGateway {
                 invoke_service(&self.registry, &service, &method, json_params, conn).await
             }
             Method::Post => {
+                // A browser cannot send a cross-origin request with a JSON
+                // content type without a CORS preflight; requiring it closes the
+                // "simple request" path (text/plain, form encoding) even when
+                // the origin check is disabled. Runs before the body is read.
+                let content_type = conn.request_headers().get_str("content-type");
+                if !content_type.is_some_and(is_json_content_type) {
+                    return self.unsupported_media_type(conn, origin);
+                }
                 let body = conn.request_body_string().await.unwrap_or_default();
                 let json_params = match parse_json_body(&body) {
                     Ok(value) => value,

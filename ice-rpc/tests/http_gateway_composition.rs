@@ -196,11 +196,13 @@ async fn wait_for(port: u16) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn custom_handlers_and_the_configuration_compose_with_the_rest_routes() {
-    // Server 1: custom routes on both sides of the gateway, decline mode.
+    // Server 1: custom routes on both sides of the gateway, decline mode, and a
+    // small POST body limit so the oversize tests stay cheap.
     let compose_port = free_port();
     let compose_config = HttpGatewayConfig::new()
         .with_unmatched(Unmatched::Decline)
-        .with_bind_address(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        .with_bind_address(IpAddr::V4(Ipv4Addr::LOCALHOST))
+        .with_max_body_bytes(64);
     let compose_server = {
         let config = compose_config.clone();
         tokio::spawn(async move {
@@ -274,6 +276,67 @@ async fn custom_handlers_and_the_configuration_compose_with_the_rest_routes() {
             json_post.body.contains("\"status\":\"ok\""),
             "{}",
             json_post.body
+        );
+
+        // A body over the configured limit is reported as 413 instead of being
+        // read as "no argument"; a body exactly at the limit still goes through.
+        let oversized_body = format!("{{\"x\":\"{}\"}}", "a".repeat(64));
+        let oversized = post(
+            compose_port,
+            "/MockService/echo",
+            Some("application/json"),
+            &oversized_body,
+        )
+        .await;
+        assert_eq!(oversized.status, 413);
+        assert!(
+            oversized.body.contains("E_PAYLOAD_TOO_LARGE"),
+            "{}",
+            oversized.body
+        );
+
+        // The media-type check runs first: an oversized body of the wrong type
+        // is still a 415.
+        let oversized_wrong_type = post(
+            compose_port,
+            "/MockService/echo",
+            Some("text/plain"),
+            &oversized_body,
+        )
+        .await;
+        assert_eq!(oversized_wrong_type.status, 415);
+
+        // Exactly at the limit is accepted: the limit is inclusive.
+        let at_limit = format!("{{\"x\":\"{}\"}}", "a".repeat(56));
+        assert_eq!(at_limit.len(), 64);
+        let accepted = post(
+            compose_port,
+            "/MockService/echo",
+            Some("application/json"),
+            &at_limit,
+        )
+        .await;
+        assert_eq!(accepted.status, 200);
+        assert!(
+            accepted.body.contains("\"status\":\"ok\""),
+            "{}",
+            accepted.body
+        );
+
+        // The limit applies to a chunked body as well, not only to one framed
+        // by Content-Length.
+        let chunked = format!(
+            "POST /MockService/echo HTTP/1.1\r\nHost: 127.0.0.1:{compose_port}\r\n\
+             Content-Type: application/json\r\nTransfer-Encoding: chunked\r\n\
+             Connection: close\r\n\r\n{:x}\r\n{oversized_body}\r\n0\r\n\r\n",
+            oversized_body.len()
+        );
+        let chunked_too_large = exchange(compose_port, chunked).await;
+        assert_eq!(chunked_too_large.status, 413);
+        assert!(
+            chunked_too_large.body.contains("E_PAYLOAD_TOO_LARGE"),
+            "{}",
+            chunked_too_large.body
         );
 
         // Introspection is claimed by the gateway...

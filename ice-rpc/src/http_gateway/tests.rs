@@ -288,17 +288,21 @@ fn the_configuration_defaults_and_builder_are_stable() {
     );
     assert_eq!(config.introspection, Introspection::Enabled);
     assert_eq!(config.unmatched, Unmatched::NotFound);
+    assert_eq!(config.max_body_bytes, DEFAULT_MAX_BODY_BYTES);
+    assert_eq!(DEFAULT_MAX_BODY_BYTES, 10 * 1024 * 1024);
     assert_eq!(HttpGatewayConfig::default(), config);
 
     let config = config
         .with_bind_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
         .with_origin_policy(OriginPolicy::AllowAny)
         .with_introspection(Introspection::Disabled)
-        .with_unmatched(Unmatched::Decline);
+        .with_unmatched(Unmatched::Decline)
+        .with_max_body_bytes(4096);
     assert_eq!(config.bind_address(), IpAddr::V4(Ipv4Addr::UNSPECIFIED));
     assert_eq!(config.origin, OriginPolicy::AllowAny);
     assert_eq!(config.introspection, Introspection::Disabled);
     assert_eq!(config.unmatched, Unmatched::Decline);
+    assert_eq!(config.max_body_bytes, 4096);
 }
 
 #[test]

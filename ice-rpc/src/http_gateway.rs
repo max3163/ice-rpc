@@ -66,10 +66,12 @@
 //! | the service emitted no value | `200`, without `data` |
 //! | **one-way method** | **`202`**, with `delivered` |
 //! | invalid arguments, or a business error | `400` |
+//! | an unreadable `POST` body | `400` |
 //! | the transport failed | `502` |
 //! | unknown service, or unknown method | `404` |
 //! | another HTTP verb | `405` |
 //! | a `POST` whose `Content-Type` is not `application/json` | `415` |
+//! | a `POST` body over the configured limit | `413` |
 //!
 //! `202 Accepted` is the honest answer for a one-way method: the gateway
 //! published the request, and **no answer will ever exist**. `delivered` says
@@ -85,6 +87,13 @@
 //! this check closes the "simple request" path (`text/plain`, form encoding) a
 //! foreign page could otherwise use, even when the origin policy is widened or
 //! disabled.
+//!
+//! The body is read up to `max_body_bytes` (10 MiB by default, see
+//! [`HttpGatewayConfig::with_max_body_bytes`]); a larger body is refused with
+//! `413 E_PAYLOAD_TOO_LARGE`, and a body that cannot be read — a dropped
+//! connection or malformed framing — with `400 E_INVALID_BODY`. Neither is
+//! silently treated as an empty body, and the read failure is logged rather than
+//! returned to the caller.
 //!
 //! `GET` carries its arguments in the URL, and a cross-origin navigation does not
 //! always send an `Origin` header; expose read-only methods through it and use
@@ -210,13 +219,21 @@ pub enum Unmatched {
     Decline,
 }
 
+/// Default maximum `POST` body size, in bytes (10 MiB).
+///
+/// This is the limit `trillium-http` applies to a received body by default; the
+/// gateway now sets it explicitly so a `POST` over the limit is reported as
+/// `413 E_PAYLOAD_TOO_LARGE` instead of being read as an empty body.
+const DEFAULT_MAX_BODY_BYTES: u64 = 10 * 1024 * 1024;
+
 /// Configuration of the HTTP REST gateway.
 ///
 /// [`HttpGatewayConfig::new()`] reproduces the historical gateway: loopback
 /// binding, the `ICE_HTTP_ALLOWED_ORIGIN` domain allowlist (default
-/// `my-domain.com`), introspection enabled and a JSON `404` for an unknown
-/// route. The fields are private, so every value is set with a consuming builder
-/// method; a new field is therefore additive, not a breaking change.
+/// `my-domain.com`), introspection enabled, a JSON `404` for an unknown route
+/// and a 10 MiB `POST` body limit. The fields are private, so every value is set
+/// with a consuming builder method; a new field is therefore additive, not a
+/// breaking change.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpGatewayConfig {
     /// Address the server binds to.
@@ -227,6 +244,8 @@ pub struct HttpGatewayConfig {
     introspection: Introspection,
     /// What a request matching no route is answered with.
     unmatched: Unmatched,
+    /// Maximum `POST` body size, in bytes, read before a `413`.
+    max_body_bytes: u64,
 }
 
 impl HttpGatewayConfig {
@@ -242,6 +261,7 @@ impl HttpGatewayConfig {
             origin: OriginPolicy::AllowDomains(vec![allowed_origin_domain()]),
             introspection: Introspection::Enabled,
             unmatched: Unmatched::NotFound,
+            max_body_bytes: DEFAULT_MAX_BODY_BYTES,
         }
     }
 
@@ -276,6 +296,21 @@ impl HttpGatewayConfig {
     #[must_use]
     pub fn with_unmatched(mut self, unmatched: Unmatched) -> Self {
         self.unmatched = unmatched;
+        self
+    }
+
+    /// Sets the maximum `POST` body size, in bytes. Default: 10 MiB.
+    ///
+    /// A larger body is refused with `413 E_PAYLOAD_TOO_LARGE` before it is
+    /// parsed. The value applies to the requests the gateway serves and
+    /// overrides `trillium-http`'s per-body default, so a composed server that
+    /// sets a stricter `HttpConfig::received_body_max_len` must also set it
+    /// here. Keep the value as small as the exposed methods need: every
+    /// concurrent request may hold up to this many bytes while its JSON is
+    /// parsed.
+    #[must_use]
+    pub fn with_max_body_bytes(mut self, max_body_bytes: u64) -> Self {
+        self.max_body_bytes = max_body_bytes;
         self
     }
 
@@ -405,6 +440,42 @@ impl HttpGateway {
         )
     }
 
+    /// Answers a `POST` whose body could not be read.
+    ///
+    /// A body over the configured limit is `413 E_PAYLOAD_TOO_LARGE`; any other
+    /// read failure is `400 E_INVALID_BODY`. The failure detail is logged, never
+    /// returned to the caller.
+    fn body_error(&self, conn: Conn, origin: Option<&str>, error: trillium::Error) -> Conn {
+        // A `Content-Length` body reports the limit as `ReceivedBodyTooLong`; the
+        // chunked reader reports it as an io error of kind `Unsupported`
+        // ("content too long"). Both mean the same thing for the caller.
+        let over_limit = match &error {
+            trillium::Error::ReceivedBodyTooLong(_) => true,
+            trillium::Error::Io(io) => io.kind() == std::io::ErrorKind::Unsupported,
+            _ => false,
+        };
+        if over_limit {
+            return self.cors_error(
+                conn,
+                origin,
+                413,
+                "E_PAYLOAD_TOO_LARGE",
+                format!(
+                    "The request body exceeds the gateway's {} byte limit.",
+                    self.config.max_body_bytes
+                ),
+            );
+        }
+        log::warn!("[http-gateway] the request body could not be read: {error}");
+        self.cors_error(
+            conn,
+            origin,
+            400,
+            "E_INVALID_BODY",
+            "The request body could not be read.",
+        )
+    }
+
     /// Answers `404 E_UNKNOWN_ROUTE`, the historical answer for a path the
     /// gateway does not serve.
     fn unknown_route(&self, conn: Conn, origin: Option<&str>) -> Conn {
@@ -514,7 +585,18 @@ impl HttpGateway {
                 if !content_type.is_some_and(is_json_content_type) {
                     return self.unsupported_media_type(conn, origin);
                 }
-                let body = conn.request_body_string().await.unwrap_or_default();
+                // Bound the read to the configured limit and report a failed
+                // read instead of letting it pass for an empty body: `""` used
+                // to become `null`, which looked like a call with no argument.
+                let body_result = conn
+                    .request_body()
+                    .with_max_len(self.config.max_body_bytes)
+                    .read_string()
+                    .await;
+                let body = match body_result {
+                    Ok(body) => body,
+                    Err(error) => return self.body_error(conn, origin, error),
+                };
                 let json_params = match parse_json_body(&body) {
                     Ok(value) => value,
                     Err(message) => {

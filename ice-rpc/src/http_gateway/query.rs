@@ -101,8 +101,9 @@ pub(super) fn is_json_content_type(value: &str) -> bool {
 /// Parses the body of a `POST`.
 ///
 /// Reached only once the request declared `Content-Type: application/json` (see
-/// [`is_json_content_type`]). An empty body keeps its historical meaning — "no
-/// argument" — so a zero-argument method called with
+/// [`is_json_content_type`]) and its body was read within the configured limit.
+/// An empty body keeps its historical meaning — "no argument" — so a
+/// zero-argument method called with
 /// `curl -X POST -H 'Content-Type: application/json'` still works. A non-empty
 /// body that is not valid JSON is reported as `E_INVALID_JSON` instead of being
 /// silently passed as `null`, which used to surface as a misleading

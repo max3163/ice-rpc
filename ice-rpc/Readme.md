@@ -668,6 +668,11 @@ policy is widened (`AllowAny`) or disabled (`Disabled`). Widening the origin
 policy is not authentication: keep an authenticating handler or reverse proxy in
 front of a gateway that exposes mutating methods.
 
+The body is read up to `max_body_bytes` (10 MiB by default,
+`HttpGatewayConfig::with_max_body_bytes`): a larger body gets
+`413 E_PAYLOAD_TOO_LARGE`, and a body that cannot be read gets
+`400 E_INVALID_BODY` — neither is silently treated as an empty body.
+
 `GET` carries its arguments in the URL, and a cross-origin navigation does not
 always send an `Origin` header: expose read-only methods through it and use
 `POST` for the others.
@@ -718,6 +723,7 @@ rate limiting). One placed **after** it only runs for a path the gateway decline
 | CORS policy        | the `ICE_HTTP_ALLOWED_ORIGIN` domain allowlist (`my-domain.com` when unset) | `with_origin_policy` (`AllowDomains`, `AllowAny`, `Disabled`) |
 | `/_rpc/...` routes | enabled                                                                     | `with_introspection`                                          |
 | Unmatched request  | JSON `404` (`E_UNKNOWN_ROUTE`)                                              | `with_unmatched` (`NotFound`, `Decline`)                      |
+| `POST` body limit  | 10 MiB                                                                      | `with_max_body_bytes`                                         |
 
 ## Phoenix Channels gateway (optional)
 

@@ -30,6 +30,7 @@ use ice_rpc::json::{
 static MOCK_METHODS: &[JsonMethodInfo] = &[
     JsonMethodInfo::new("echo", &[], "bool", "String", false),
     JsonMethodInfo::new("fail", &[], "bool", "String", false),
+    JsonMethodInfo::new("broken", &[], "bool", "String", false),
 ];
 
 /// The JSON view of the single service the gateways expose.
@@ -64,6 +65,14 @@ impl JsonInvoker for MockInvoker {
             }
             "fail" => {
                 let _ = sink.fail(JsonCallError::Business("no".to_string())).await;
+                Some(())
+            }
+            "broken" => {
+                let _ = sink
+                    .fail(JsonCallError::Transport(
+                        "ProtocolMismatch: remove /tmp/iceoryx2 and rebuild".to_string(),
+                    ))
+                    .await;
                 Some(())
             }
             _ => None,
@@ -383,6 +392,22 @@ async fn custom_handlers_and_the_configuration_compose_with_the_rest_routes() {
         let business = request(compose_port, "GET", "/MockService/fail", None).await;
         assert_eq!(business.status, 400);
         assert!(business.body.contains("E_BUSINESS"), "{}", business.body);
+
+        // A transport failure keeps its stable 502/E_TRANSPORT but hides the
+        // internal detail, which belongs to the log.
+        let broken = request(compose_port, "GET", "/MockService/broken", None).await;
+        assert_eq!(broken.status, 502);
+        assert!(broken.body.contains("E_TRANSPORT"), "{}", broken.body);
+        assert!(
+            broken.body.contains("The call could not be completed."),
+            "{}",
+            broken.body
+        );
+        assert!(
+            !broken.body.contains("/tmp/iceoryx2"),
+            "the transport detail must stay in the log: {}",
+            broken.body
+        );
 
         // Introspection disabled: the routes fall through to the fallback.
         let hidden = request(policy_port, "GET", "/_rpc/services", None).await;

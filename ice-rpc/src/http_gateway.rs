@@ -60,6 +60,11 @@
 //! `E_TRANSPORT`, `E_INVALID_JSON`, …), so a Web client can switch on it instead
 //! of parsing the human-readable `error`.
 //!
+//! A transport failure answers `502 E_TRANSPORT` with a **generic** message: the
+//! underlying detail (an iceoryx2 error, the root-path, the purge procedure) is
+//! logged and never returned to the caller. `E_INVALID_ARGS` and `E_BUSINESS`
+//! messages come from the service and are returned as-is.
+//!
 //! | Case | HTTP status |
 //! |---|---|
 //! | the call succeeded | `200` |
@@ -764,11 +769,18 @@ async fn invoke_service(
             // The code belongs to the JSON contract, the HTTP status to the
             // transport; neither table is duplicated here.
             let code = error.code();
-            // Move the message instead of formatting it: the body owns it anyway.
+            // The service's own messages (bad arguments, a business refusal) go to
+            // the caller. A transport message names the underlying failure — an
+            // iceoryx2 variant, the root-path, the purge procedure — which is
+            // operator information: log it and answer a stable generic message.
             let message = match error {
-                JsonCallError::InvalidArgs(message)
-                | JsonCallError::Business(message)
-                | JsonCallError::Transport(message) => message,
+                JsonCallError::InvalidArgs(message) | JsonCallError::Business(message) => message,
+                JsonCallError::Transport(detail) => {
+                    log::warn!(
+                        "[http-gateway] transport failure on '{service}.{method}': {detail}"
+                    );
+                    "The call could not be completed.".to_string()
+                }
             };
             json_response(conn, status, error_body(code, message))
         }

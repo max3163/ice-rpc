@@ -652,6 +652,9 @@ object.
 Responses use `{"status":"ok","data":…}` on success and
 `{"status":"error","code":"E_…","error":"…"}` on failure, with stable codes
 (`E_BUSINESS`, `E_INVALID_JSON`, `E_UNKNOWN_SERVICE`, `E_UNKNOWN_METHOD`, …).
+A transport failure answers `502 E_TRANSPORT` with a generic message; the
+underlying detail is logged, not returned. `E_INVALID_ARGS` and `E_BUSINESS`
+messages come from the service and pass through.
 
 The handler checks the `Origin` header: absent → the request passes (non-browser
 clients); present → it must match `*.{domain}` or `{domain}`; otherwise `403`.

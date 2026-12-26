@@ -24,7 +24,6 @@
 
 use std::time::{Duration, Instant};
 
-use ice_rpc::codegen::iceoryx2::prelude::SemanticString;
 use ice_rpc::codegen::{ServiceDispatcher, ServiceRef, service_id_of, spawn_native_service};
 
 /// Channel — and service name — the test creates on the bus.
@@ -61,11 +60,8 @@ fn probe_services() -> usize {
 /// the count before and after rather than asserting it is empty: an observer or
 /// another provider may own entries of its own.
 fn node_entries() -> usize {
-    let config = ice_rpc::codegen::iceoryx2::config::Config::global_config();
-    // Bound first: `node_dir` returns the path by value, and `as_bytes` borrows it.
-    let node_dir = config.global.node_dir();
-    let dir = std::str::from_utf8(node_dir.as_bytes()).unwrap_or_default();
-    std::fs::read_dir(dir)
+    let dir = ice_rpc::monitor::iceoryx2_layout().node_dir;
+    std::fs::read_dir(&dir)
         .map(|entries| entries.count())
         .unwrap_or(0)
 }

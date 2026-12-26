@@ -105,7 +105,7 @@ pub(super) fn spawn_response_dispatcher(channel: String, ports: Arc<ConsumerPort
             Direction::Response,
             &ports.subscriber,
             &ports.listener,
-            || cancel.is_cancelled(),
+            &cancel,
             |header, payload| {
                 // Cloned out so the lock is released before the handler runs.
                 let handler = lock(&ports.handlers).get(&header.correlation_id).cloned();

@@ -47,10 +47,11 @@ impl ShutdownRegistry {
 
     /// Waits for all registered threads to finish, then clears the registry.
     ///
-    /// The joins are **bounded**: a dispatch loop polls its stop token at most
-    /// every `WAITSET_DEADLINE` (1 ms), so a cancelled loop returns within a
-    /// millisecond. Blocking here is deliberate — this is the shutdown path, and
-    /// the alternative is a process that exits before its ports are dropped.
+    /// The joins are **bounded**: cancelling the stop token notifies a
+    /// `UserTrigger` attached to each dispatch `WaitSet`, so a parked loop wakes
+    /// at once instead of on a timeout. Blocking here is deliberate — this is the
+    /// shutdown path, and the alternative is a process that exits before its
+    /// ports are dropped.
     ///
     /// # Returns
     /// Number of threads awaited.

@@ -198,6 +198,9 @@ pub fn list_services() -> Result<Vec<ServiceInfo>, RpcError> {
 /// The observer needs it to *measure* the shared-memory footprint on disk: the
 /// segments are named concepts (`prefix + name + data_segment_suffix`) created
 /// under [`Iceoryx2Layout::root_path`] (and, on Linux, possibly `/dev/shm`).
+/// iceoryx2 0.11 lays them out in subdirectories of the root path
+/// (`data-segments/`, `events/`, ...); the observer's walk recurses, so the
+/// measurement is unaffected.
 #[derive(Debug, Clone)]
 pub struct Iceoryx2Layout {
     /// Root directory of the iceoryx2 resources.
@@ -213,16 +216,26 @@ pub struct Iceoryx2Layout {
 }
 
 /// Returns the filesystem layout currently used by iceoryx2.
+///
+/// Since iceoryx2 0.11 the resource directories and file suffixes are no longer
+/// fields of [`Config`](iceoryx2::config::Config); they are exposed through the
+/// `config::internal` helpers that the engine itself uses. The layout keeps the
+/// same shape (`root/nodes`, `root/services`, the `.data` segment suffix) so the
+/// observer's footprint measurement stays unchanged.
 pub fn iceoryx2_layout() -> Iceoryx2Layout {
     let config = crate::config::build_iceoryx2_config();
     let global = &config.global;
+    let node_dir = iceoryx2::config::internal::dirs::node_dir_hint(&config);
+    let service_dir = iceoryx2::config::internal::dirs::service_static_config_dir_hint(&config);
     Iceoryx2Layout {
         root_path: String::from_utf8_lossy(global.root_path().as_bytes()).into_owned(),
-        service_dir: String::from_utf8_lossy(global.service_dir().as_bytes()).into_owned(),
-        node_dir: String::from_utf8_lossy(global.node_dir().as_bytes()).into_owned(),
+        service_dir: String::from_utf8_lossy(service_dir.as_bytes()).into_owned(),
+        node_dir: String::from_utf8_lossy(node_dir.as_bytes()).into_owned(),
         prefix: String::from_utf8_lossy(global.prefix.as_bytes()).into_owned(),
-        data_segment_suffix: String::from_utf8_lossy(global.service.data_segment_suffix.as_bytes())
-            .into_owned(),
+        data_segment_suffix: String::from_utf8_lossy(
+            iceoryx2::config::internal::suffix::DATA_SEGMENT.as_bytes(),
+        )
+        .into_owned(),
     }
 }
 

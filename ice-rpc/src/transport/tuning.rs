@@ -6,14 +6,14 @@
 //!   changing one is a wire-protocol change and requires bumping
 //!   [`PROTOCOL_VERSION`](crate::types::consts::PROTOCOL_VERSION), so they are
 //!   compiled in and never exposed;
-//! - the **runtime tuning** (`WAITSET_DEADLINE`, `IDLE_SPINS`, ...): invisible to
+//! - the **runtime tuning** (`IDLE_SPINS`, ...): invisible to
 //!   a peer, so a process may adjust them on its own.
 //!
 //! The service limits one might expect here — publishers, subscribers, nodes,
 //! subscriber buffer size, slice length and loaned samples — are deliberately
 //! **absent**. They are deployment policy, not implementation choices: every
 //! participant inherits them from the iceoryx2 configuration it resolves. The one
-//! exception is the slice length, which iceoryx2 0.10 does not expose in its
+//! exception is the slice length, which iceoryx2 does not expose in its
 //! configuration and whose builder default is `1`; the developer declares it per
 //! channel with `#[service(max_slice_len = N)]`, see [`DEFAULT_MAX_SLICE_LEN`].
 //! The allocation policy of a channel's publishers is declared next to it with
@@ -25,7 +25,6 @@
 //! | `PAYLOAD_ALIGNMENT` | 16 | the alignment `rkyv::to_bytes` produces, so a sample decodes in place |
 //! | `REQUEST_SCRATCH_CAPACITY` | 256 bytes | starting size of the per-thread request buffer; rkyv grows it when a request is larger |
 //! | `enable_safe_overflow` | **false** | enabled, a full subscriber buffer silently overwrites its oldest pending sample, losing a request that is never answered; disabled, `send()` reports `0` delivered and the publisher retries, turning the overflow into backpressure |
-//! | `WAITSET_DEADLINE` | 1 ms | bounds the cost of a missed notification |
 //! | `IDLE_SPINS` | 2 000 yields | the hot path stays at polling speed, the idle path blocks on the `WaitSet` |
 
 use std::time::Duration;
@@ -73,12 +72,6 @@ pub(super) const PUBLISH_RETRY_SLEEP: Duration = Duration::from_millis(1);
 /// A full channel is the normal case of a burst; a sleep costs the system timer.
 pub(super) const PUBLISH_SPIN_ATTEMPTS: u32 = 4_096;
 
-/// Upper bound on how long a dispatch thread blocks before it drains again.
-///
-/// The wait itself is event-driven; this deadline is the safety net that bounds
-/// the cost of a missed notification.
-pub(super) const WAITSET_DEADLINE: Duration = Duration::from_millis(1);
-
 /// Attempts made to open the ports of a channel before giving up on it.
 ///
 /// iceoryx2 answers `SystemInFlux` when another process is creating or removing
@@ -114,7 +107,6 @@ mod tests {
         assert_eq!(DEFAULT_MAX_SLICE_LEN, 256);
         assert_eq!(DEFAULT_MAX_LOANED_SAMPLES, 2);
         assert_eq!(REQUEST_SCRATCH_CAPACITY, 256);
-        assert_eq!(WAITSET_DEADLINE, Duration::from_millis(1));
         assert_eq!(IDLE_SPINS, 2_000);
     }
 

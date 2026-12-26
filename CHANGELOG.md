@@ -10,17 +10,21 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 - **locator:** Add typed service readiness probe and bounded wait
 - **readiness:** Publish the channel manifest in iceoryx2 service attributes
+- **rx:** Add `CancellationToken::on_cancel` hook for blocking threads
 
 ### Changed
 
 - **codegen:** Unify channel config and macro codegen
 - **runtime:** Split HTTP, locator and JSON modules
 - **channels:** Deduplicate routing and test suites
+- **transport:** Build the dispatch `WaitSet` from the process node (iceoryx2 0.11 API)
+- **transport:** Wake idle dispatch `WaitSet`s with a 0.11 `UserTrigger` instead of a 1 ms polling deadline
 
 ### Dependencies
 
 - **deps:** Update rust crate trillium to v1.6.0
 - **deps:** Update rust crate tokio to v1.55.0
+- **deps:** Migrate iceoryx2 and iceoryx2-bb-posix to v0.11.0
 
 ### Documentation
 

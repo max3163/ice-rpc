@@ -19,7 +19,7 @@ version = "0.5.6"
 # since 1.98, and declares **no** `rust-version` of its own, so cargo's
 # MSRV-aware resolution cannot see it: only a build run on the floor catches it.
 # Below that, `sysinfo` 0.39 (the optional `process-metrics` feature of
-# `ice-rpc-monitor`) needs 1.95, `iceoryx2` 0.10 needs 1.89, and the library
+# `ice-rpc-monitor`) needs 1.95, `iceoryx2` 0.11 needs 1.89, and the library
 # crates themselves only need older features (`std::mem::offset_of!` is 1.77,
 # `u64::div_ceil` is 1.73, `OnceLock` is 1.70); the napi family pulled in by
 # `gateway_nodejs` needs 1.88. Keeping the value as low as the dependencies allow
@@ -143,10 +143,10 @@ napi-build = "2"
 # that is still wanted. A deployment that needs iceoryx2's own diagnostics back
 # enables `iceoryx2/log` (or `iceoryx2/tracing`), which routes them to the
 # application's logger instead of the terminal.
-iceoryx2 = { version = "0.10.1", default-features = false, features = ["std"] }
+iceoryx2 = { version = "0.11.0", default-features = false, features = ["std"] }
 # `SignalHandler` (the `WaitSet` termination path) and the `shm_open` marker
 # sweep. Used by `ice-rpc` and by `ice-rpc-monitor`'s shutdown bridge.
-iceoryx2-bb-posix = "0.10.1"
+iceoryx2-bb-posix = "0.11.0"
 # Property-based testing, **dev-only** (declared here, in `[dev-dependencies]`
 # of the crates that use it, never as a normal dependency). `default-features =
 # false` with `std` drops the `fork` runner, hence `rusty-fork`/`tempfile`/

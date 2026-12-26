@@ -328,11 +328,12 @@ Three consequences worth knowing:
   actually observed were all `*.event_mgmt.shm_state` — the `_mgmt` storage of an
   **event service**, the one resource the dead-node reaping does not remove
   (it stops at the service and port _tags_);
-- every segment operation enumerates that directory, which is where the
-  `< Win32 API error > ... FindNextFileA ... [ 18 ]` lines on Windows come from.
-  Error 18 is _no more files_: that is the end of the scan, printed through a
-  wrapper that cannot render the message. Their frequency tracks what the
-  directory holds, and they are harmless.
+- every segment operation enumerates that directory. iceoryx2 0.10 also printed a
+  `< Win32 API error > ... FindNextFileA ... [ 18 ]` line whenever the scan
+  reached the end of the directory (error 18 is _no more files_, the normal end),
+  through a wrapper that could not render the message; iceoryx2 0.11 fixes that
+  scan (`eclipse-iceoryx/iceoryx2#1737`), so the lines are gone. They were
+  harmless.
 
 Since the directory is shared with everything else on the machine, never delete
 it wholesale: only the `iox2_*` entries belong to iceoryx2, and only when nothing

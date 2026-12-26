@@ -36,7 +36,8 @@ pub struct ChannelHealth {
 ///
 /// A **measurement**, not a computation: iceoryx2 exposes no public segment-size
 /// getter, so the observer sums the segment files (`prefix + … + .data`) it finds
-/// under the iceoryx2 root path and, on Unix, under `/dev/shm`.
+/// under the iceoryx2 root path (recursing into the subdirectories iceoryx2 0.11
+/// uses) and, on Unix, under `/dev/shm`.
 ///
 /// Platform note: this only works where the segments are **file-backed**. On
 /// Linux that is the POSIX shared memory in `/dev/shm`; on Windows the segments

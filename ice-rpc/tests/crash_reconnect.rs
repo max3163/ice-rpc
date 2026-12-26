@@ -139,8 +139,8 @@ fn dump_nodes() -> Vec<(u32, &'static str)> {
             NodeState::Inaccessible(_) => "Inaccessible",
             NodeState::Undefined(_) => "Undefined",
         };
-        // iceoryx2 0.10: `pid()` is generic over the service and returns a
-        // `Result` (a `UniqueIdGenerator` may not provide a process id).
+        // `pid()` is generic over the service and returns a `Result` (a
+        // `UniqueIdGenerator` may not provide a process id).
         let pid = state
             .node_id()
             .pid::<Service>()

@@ -34,9 +34,10 @@
 //!
 //! `RUST_LOG` drives the subscriber (default: `info`).
 //!
-//! On Windows, `iceoryx2` prints `< Win32 API error >` lines on stderr while it
-//! scans the shared-memory directory: they come from `iceoryx2-pal-posix` and have
-//! nothing to do with this demo.
+//! On Windows, iceoryx2 0.10 used to print `< Win32 API error >` lines on stderr
+//! while it scanned the shared-memory directory (a harmless end-of-scan artifact
+//! of `iceoryx2-pal-posix`); iceoryx2 0.11 fixes that scan, so a modern build is
+//! silent here.
 //!
 //! # The two halves of the feature
 //!

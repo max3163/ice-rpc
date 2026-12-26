@@ -218,7 +218,7 @@ pub(super) fn spawn_channel(
             Direction::Request,
             &ports.subscriber,
             &ports.listener,
-            || stop.is_cancelled(),
+            &stop,
             |header, payload| handle_request(&channel, &table, &hub, &spawner, header, payload),
         );
         log::info!("[transport] channel '{channel}' stopped");

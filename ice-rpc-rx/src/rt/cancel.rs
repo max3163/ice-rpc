@@ -13,6 +13,9 @@ use std::task::{Context, Poll, Waker};
 struct Inner {
     cancelled: AtomicBool,
     wakers: Mutex<Vec<Waker>>,
+    /// Blocking hooks run once when the token is cancelled. See
+    /// [`CancellationToken::on_cancel`].
+    hooks: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
 }
 
 /// A token that can be awaited and cancelled from any thread.
@@ -30,14 +33,23 @@ impl CancellationToken {
             inner: Arc::new(Inner {
                 cancelled: AtomicBool::new(false),
                 wakers: Mutex::new(Vec::new()),
+                hooks: Mutex::new(Vec::new()),
             }),
         }
     }
 
-    /// Cancels the token, waking all the tasks currently waiting on it.
+    /// Cancels the token, running the blocking hooks and waking all the tasks
+    /// currently waiting on it.
     pub fn cancel(&self) {
         if self.inner.cancelled.swap(true, Ordering::SeqCst) {
             return;
+        }
+        // Hooks are moved out of the lock before they run, so a hook that
+        // re-enters the token cannot deadlock on it.
+        let hooks =
+            std::mem::take(&mut *self.inner.hooks.lock().unwrap_or_else(|e| e.into_inner()));
+        for hook in hooks {
+            hook();
         }
         let wakers =
             std::mem::take(&mut *self.inner.wakers.lock().unwrap_or_else(|e| e.into_inner()));
@@ -50,6 +62,32 @@ impl CancellationToken {
     #[inline]
     pub fn is_cancelled(&self) -> bool {
         self.inner.cancelled.load(Ordering::SeqCst)
+    }
+
+    /// Registers a hook that runs **once** when the token is cancelled.
+    ///
+    /// Unlike [`poll_cancelled`](Self::poll_cancelled), which is waker-based and
+    /// meant for async tasks, this is for a blocking thread that cannot be woken
+    /// through a [`Waker`]: the hook typically notifies an iceoryx2
+    /// `UserTrigger` so a thread parked in a `WaitSet` wakes on cancellation.
+    ///
+    /// If the token is already cancelled the hook runs immediately, so a
+    /// registration that races a cancellation cannot be lost.
+    pub fn on_cancel(&self, hook: impl FnOnce() + Send + 'static) {
+        if self.is_cancelled() {
+            hook();
+            return;
+        }
+        let mut hooks = self.inner.hooks.lock().unwrap_or_else(|e| e.into_inner());
+        // Re-check under the lock: a cancellation that landed between the first
+        // check and acquiring the lock has already taken the (empty) list, so
+        // the hook must run here or it would never run.
+        if self.is_cancelled() {
+            drop(hooks);
+            hook();
+            return;
+        }
+        hooks.push(Box::new(hook));
     }
 
     /// Returns a future that completes when the token is cancelled.
@@ -393,5 +431,50 @@ mod tests {
         let dbg = format!("{:?}", token);
         assert!(dbg.contains("CancellationToken"));
         assert!(dbg.contains("false"));
+    }
+
+    #[test]
+    fn on_cancel_hook_runs_when_the_token_is_cancelled() {
+        let token = CancellationToken::new();
+        let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&ran);
+        token.on_cancel(move || flag.store(true, Ordering::SeqCst));
+
+        assert!(!ran.load(Ordering::SeqCst), "nothing runs before cancel");
+        token.cancel();
+        assert!(ran.load(Ordering::SeqCst), "the hook must run on cancel");
+    }
+
+    #[test]
+    fn on_cancel_hook_runs_immediately_when_already_cancelled() {
+        let token = CancellationToken::new();
+        token.cancel();
+
+        let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&ran);
+        token.on_cancel(move || flag.store(true, Ordering::SeqCst));
+
+        assert!(
+            ran.load(Ordering::SeqCst),
+            "a late registration must not miss the cancellation"
+        );
+    }
+
+    #[test]
+    fn on_cancel_hook_runs_exactly_once() {
+        let token = CancellationToken::new();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        token.on_cancel(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        });
+
+        token.cancel();
+        token.cancel();
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "cancel is idempotent, so the hook fires once"
+        );
     }
 }

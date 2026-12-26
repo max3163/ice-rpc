@@ -102,8 +102,9 @@ fn open_view(channel: &str, direction: Direction) -> DirectionView {
 ///
 /// `native_call` and the provider open their ports with `open_or_create`: a caller
 /// that reaches a service before the provider has created it creates it too, and
-/// iceoryx2 0.10 can abort the whole process on that double registration
-/// (`RegisteredServices::insert()`, exit `0xc0000409` on Windows). A read-only view
+/// iceoryx2 can abort the whole process on that double registration
+/// (`RegisteredServices::insert()`, exit `0xc0000409` on Windows — still fatal
+/// through 0.11). A read-only view
 /// never creates anything, so opening both directions is a readiness barrier: when
 /// it returns, the provider has created all four iceoryx2 services (the two pub/sub
 /// and the two event ones), and the caller can only open what already exists — it

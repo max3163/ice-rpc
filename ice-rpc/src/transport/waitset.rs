@@ -3,7 +3,7 @@
 use iceoryx2::prelude::*;
 use iceoryx2::waitset::WaitSetRunResult;
 
-use super::{Iox, IoxListener};
+use super::{Iox, IoxListener, WAITSET_SIGNAL_POLL};
 
 /// Blocks on `waitset` until the data listener or the cancellation trigger fires.
 ///
@@ -17,9 +17,13 @@ use super::{Iox, IoxListener};
 /// the listener and resetting the trigger clears the edges; the samples
 /// themselves are drained by the caller through the subscriber.
 ///
-/// The wait has **no deadline**: signals are reported by the `WaitSet` itself and
-/// cancellation arrives through the [`UserTrigger`], so there is no periodic
-/// wake to fall back on.
+/// Cancellation arrives through the [`UserTrigger`], so a cancelled process
+/// wakes at once. The wait keeps a **deadline** anyway, [`WAITSET_SIGNAL_POLL`]:
+/// a termination signal is delivered to one arbitrary thread of the process, so
+/// the flag its handler sets is only seen when this wait is *entered*
+/// ([`WaitSet::wait_and_process_once_with_timeout`] reads it there) or when the
+/// signal interrupts this very thread. Re-entering is therefore the reliable
+/// path, and this deadline is what bounds its latency.
 pub(super) fn wait_for_wakeup(
     waitset: &WaitSet<Iox>,
     guard: &WaitSetGuard<'_, '_, Iox>,
@@ -27,12 +31,15 @@ pub(super) fn wait_for_wakeup(
     listener: &IoxListener,
 ) -> bool {
     let mut notified = false;
-    let result = waitset.wait_and_process_once(|attachment_id| {
-        if attachment_id.has_event_from(guard) {
-            notified = true;
-        }
-        CallbackProgression::Continue
-    });
+    let result = waitset.wait_and_process_once_with_timeout(
+        |attachment_id| {
+            if attachment_id.has_event_from(guard) {
+                notified = true;
+            }
+            CallbackProgression::Continue
+        },
+        WAITSET_SIGNAL_POLL,
+    );
 
     // Clear the readiness edges, or a stale notification keeps the port ready forever.
     let _ = listener.try_wait(|_activation| {});

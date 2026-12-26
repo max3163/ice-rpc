@@ -73,7 +73,7 @@ the same call/response semantics for a fraction of the cost.
 | `max_loaned_samples`                 | 1 024        | sizes the data segment of a publisher (`max_loaned_samples × ~400 B`): ~400 KB, against ~6.5 MB at the iceoryx2 default of 8 raised to 16 384 — untenable with dozens of services                                             |
 | `max_publishers` / `max_subscribers` | 16           | a channel is shared: every consuming process publishes on it, every provider subscribes to it                                                                                                                                |
 | `max_nodes`                          | 32           | processes that can open the same channel at once                                                                                                                                                                             |
-| WaitSet wake-up                      | event-driven | data via the listener, cancellation via a `UserTrigger`; no periodic wake, so an idle thread parks |
+| WaitSet wake-up                      | event-driven | data via the listener, cancellation via a `UserTrigger`; the wait is re-entered every 100 ms (`WAITSET_SIGNAL_POLL`), because a termination signal wakes one arbitrary thread and the flag is only read when the wait is entered |
 | idle spin                            | 2 000 yields | the hot path stays at polling speed, the idle path blocks on the `WaitSet`                                                                                                                                                   |
 
 ## 2. Zero-copy header

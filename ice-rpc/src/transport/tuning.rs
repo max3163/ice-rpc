@@ -25,6 +25,7 @@
 //! | `PAYLOAD_ALIGNMENT` | 16 | the alignment `rkyv::to_bytes` produces, so a sample decodes in place |
 //! | `REQUEST_SCRATCH_CAPACITY` | 256 bytes | starting size of the per-thread request buffer; rkyv grows it when a request is larger |
 //! | `enable_safe_overflow` | **false** | enabled, a full subscriber buffer silently overwrites its oldest pending sample, losing a request that is never answered; disabled, `send()` reports `0` delivered and the publisher retries, turning the overflow into backpressure |
+//! | `WAITSET_SIGNAL_POLL` | 100 ms | bounds how long a signal stays unseen when it is delivered to a thread that is not the waiting one |
 //! | `IDLE_SPINS` | 2 000 yields | the hot path stays at polling speed, the idle path blocks on the `WaitSet` |
 
 use std::time::Duration;
@@ -92,6 +93,24 @@ pub(super) const OPEN_RETRY_SLEEP: Duration = Duration::from_millis(50);
 /// `SignalHandler::termination_requested()` takes a process-wide mutex.
 pub(super) const SIGNAL_CHECK_SAMPLES: u32 = 256;
 
+/// Upper bound on how long a parked dispatch thread sleeps before it re-reads
+/// the process termination flag.
+///
+/// iceoryx2 hands a `SIGINT`/`SIGTERM` connection to the code that waits: its
+/// signal handler only records the signal in a process-wide cell, and the
+/// `WaitSet` consumes that cell when it is *entered*, or sees `EINTR` on the
+/// `epoll_wait` of the thread it runs on. A process-directed signal is delivered
+/// to **one** arbitrary thread — Linux picks the main thread first — so a
+/// `WaitSet` parked without a deadline stays parked forever when the signal
+/// lands anywhere else, which is the common case: the main thread is the one
+/// awaiting `wait_for_shutdown()`. Re-entering the wait is therefore what makes
+/// Ctrl+C reliable, and this interval is what bounds the latency it costs.
+///
+/// The price is one wake-up per interval per *idle* dispatch thread; a busy one
+/// never reaches the wait. At 100 ms that is ten wakes per second instead of the
+/// thousand the pre-0.11 one-millisecond fallback cost.
+pub(super) const WAITSET_SIGNAL_POLL: Duration = Duration::from_millis(100);
+
 /// Consecutive empty polls spent spinning before a thread blocks on its
 /// `WaitSet`.
 pub(super) const IDLE_SPINS: u32 = 2_000;
@@ -107,6 +126,7 @@ mod tests {
         assert_eq!(DEFAULT_MAX_SLICE_LEN, 256);
         assert_eq!(DEFAULT_MAX_LOANED_SAMPLES, 2);
         assert_eq!(REQUEST_SCRATCH_CAPACITY, 256);
+        assert_eq!(WAITSET_SIGNAL_POLL, Duration::from_millis(100));
         assert_eq!(IDLE_SPINS, 2_000);
     }
 

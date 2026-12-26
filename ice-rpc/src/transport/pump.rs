@@ -45,11 +45,13 @@ pub(super) fn run_receive_loop(
         return;
     };
 
-    // The data listener and the cancellation trigger are the only two wake-up
-    // sources of the wait. With the trigger attached the wait needs no deadline:
-    // an idle dispatch thread parks until one of the two fires, instead of waking
-    // every millisecond to poll its stop token. `UserTrigger` is new in iceoryx2
-    // 0.11 and is exactly this process-local wake-up.
+    // The data listener and the cancellation trigger are the two wake-up sources
+    // of an idle wait: with the trigger attached a cancelled token reaches this
+    // thread at once, instead of on a timeout (`UserTrigger` is new in iceoryx2
+    // 0.11 and is exactly this process-local wake-up). The wait still carries a
+    // coarse deadline, `WAITSET_SIGNAL_POLL`: a termination signal wakes one
+    // arbitrary thread of the process, so the dispatch thread only sees it when
+    // it re-enters the wait.
     let Ok(trigger) = node.create_user_trigger() else {
         log::error!("[transport] '{channel}': user trigger creation failed");
         return;

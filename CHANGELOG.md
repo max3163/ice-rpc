@@ -21,6 +21,7 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 - **deps:** Update rust crate trillium to v1.6.0
 - **deps:** Update rust crate tokio to v1.55.0
+- **deps:** Update rust crate mimalloc to v3
 
 ### Documentation
 

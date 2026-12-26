@@ -26,9 +26,11 @@ expect_used = "allow"
 # the crates the compiled code names, so it cannot model that mode priority: it
 # would report the fallback dependencies on every build that selects another
 # mode, and its "remove the dependency" suggestion would break `rt-async`.
-# That lint is a cargo lint, still unstable on nightly-only `-Zcargo-lints`, so
-# it cannot be declared here without producing a manifest warning on stable; the
-# dependency tree is therefore checked by the purity step in CI.
+# It is a cargo lint that only cargo 1.101 and later knows, while the declared
+# MSRV floor is 1.98: declaring it in `[lints.cargo]` turns into an "unused
+# manifest key" warning on the floor, which is exactly the build the `msrv` job
+# relies on. The warning printed by newer toolchains is therefore left in place;
+# the dependency tree is checked by the purity step in CI.
 
 [package.metadata.docs.rs]
 # Deliberately not `all-features = true`: the execution modes are mutually

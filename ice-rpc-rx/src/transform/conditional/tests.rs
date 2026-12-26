@@ -47,7 +47,9 @@ fn take_until_keeps_the_prefix_already_emitted() {
 
     let (tx, rx) = crate::channel::<i32, String>(8);
     let (stop_tx, stop_rx) = crate::channel::<(), String>(1);
-    let mut stream = Box::pin(rx.take_until(stop_rx));
+    // The stream never moves once polled, so local pinning is enough: no
+    // heap allocation for the combinator.
+    let mut stream = std::pin::pin!(rx.take_until(stop_rx));
     let mut cx = Context::from_waker(Waker::noop());
 
     pollster::block_on(tx.send_next(1)).unwrap();

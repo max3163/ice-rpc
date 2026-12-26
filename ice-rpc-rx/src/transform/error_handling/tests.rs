@@ -144,7 +144,9 @@ fn catch_error_does_not_repoll_a_closed_source() {
     })
     .catch_error(|_| crate::of(0));
 
-    let mut stream = Box::pin(stream);
+    // The stream never moves once polled, so local pinning is enough: no
+    // heap allocation for the combinator.
+    let mut stream = std::pin::pin!(stream);
     let mut cx = Context::from_waker(std::task::Waker::noop());
 
     assert!(matches!(

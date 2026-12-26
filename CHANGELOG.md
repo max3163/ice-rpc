@@ -23,6 +23,8 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 - **deps:** Update rust crate trillium to v1.6.0
 - **deps:** Update rust crate tokio to v1.55.0
 - **deps:** Update rust crate mimalloc to v3
+- **deps:** Update rust (cargo) dependencies
+- **deps:** Update dependency @napi-rs/cli to v3.13.0
 
 ### Documentation
 
@@ -38,6 +40,7 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 - **http:** Require a JSON Content-Type on POST
 - **http:** Report an oversized POST body as 413
 - **http:** Return a generic message for transport failures
+- **rx:** Clear the unnecessary_box_pin clippy errors in ice-rpc-rx
 
 ## [0.5.6] - 2026-12-18
 

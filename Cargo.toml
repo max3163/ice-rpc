@@ -143,10 +143,10 @@ napi-build = "2"
 # that is still wanted. A deployment that needs iceoryx2's own diagnostics back
 # enables `iceoryx2/log` (or `iceoryx2/tracing`), which routes them to the
 # application's logger instead of the terminal.
-iceoryx2 = { version = "0.10.1", default-features = false, features = ["std"] }
+iceoryx2 = { version = "0.11.0", default-features = false, features = ["std"] }
 # `SignalHandler` (the `WaitSet` termination path) and the `shm_open` marker
 # sweep. Used by `ice-rpc` and by `ice-rpc-monitor`'s shutdown bridge.
-iceoryx2-bb-posix = "0.10.1"
+iceoryx2-bb-posix = "0.11.0"
 # Property-based testing, **dev-only** (declared here, in `[dev-dependencies]`
 # of the crates that use it, never as a normal dependency). `default-features =
 # false` with `std` drops the `fork` runner, hence `rusty-fork`/`tempfile`/

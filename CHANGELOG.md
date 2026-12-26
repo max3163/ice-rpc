@@ -41,6 +41,7 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 - **http:** Report an oversized POST body as 413
 - **http:** Return a generic message for transport failures
 - **rx:** Clear the unnecessary_box_pin clippy errors in ice-rpc-rx
+- **transport:** Bound the WaitSet wait so SIGINT is seen whatever thread takes it
 
 ## [0.5.6] - 2026-12-18
 

@@ -230,7 +230,7 @@ trillium-tokio = "0.6"
 # The allocator A/B: the two demo binaries opt in with `#[global_allocator]`, so
 # the measurement is a property of the **deployment**, never of the library.
 # Dev-only, like the rest of the demos.
-mimalloc = "0.1"
+mimalloc = "3.0"
 # `tracing-demo` reads the spans the `tracing` feature emits. Dev-only: the
 # subscriber of a deployment is the deployment's business.
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

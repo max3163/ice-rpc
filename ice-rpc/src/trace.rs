@@ -220,6 +220,18 @@ pub(crate) fn adopt_edge(raw: Option<&str>) {
 /// one-shot adoption is handed over only when the span will exist. The macro is
 /// expanded at the call site, which keeps `module_path!()` pointing at the
 /// gateway module that invokes it.
+///
+/// The only callers are the gateways, so the macro is gated on the same features
+/// as their modules: a build with the `tracing` feature but no gateway would
+/// otherwise compile an unused macro.
+#[cfg(any(
+    feature = "http-threads",
+    feature = "http-smol",
+    feature = "http-tokio",
+    feature = "channels-threads",
+    feature = "channels-smol",
+    feature = "channels-tokio"
+))]
 macro_rules! gateway_span {
     ($target:expr, $raw_traceparent:expr, $kind:expr, $($field:ident = $value:expr),+ $(,)?) => {{
         if !tracing::span_enabled!(
@@ -240,6 +252,14 @@ macro_rules! gateway_span {
     }};
 }
 
+#[cfg(any(
+    feature = "http-threads",
+    feature = "http-smol",
+    feature = "http-tokio",
+    feature = "channels-threads",
+    feature = "channels-smol",
+    feature = "channels-tokio"
+))]
 pub(crate) use gateway_span;
 
 /// The dispatch of [`inject`], with the hooks passed in.

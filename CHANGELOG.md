@@ -11,6 +11,7 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 - **locator:** Add typed service readiness probe and bounded wait
 - **readiness:** Publish the channel manifest in iceoryx2 service attributes
 - **transport:** Migrate to iceoryx2 0.11 and wake idle wait sets with UserTrigger
+- **trace:** Conditionally expose gateway_span macro based on feature flags
 
 ### Changed
 

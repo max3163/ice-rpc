@@ -27,6 +27,7 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 - **deps:** Update rust (cargo) dependencies
 - **deps:** Update dependency @napi-rs/cli to v3.13.0
 - **deps:** Update rust (cargo) dependencies
+- **deps:** Update rust (cargo) dependencies
 
 ### Documentation
 
